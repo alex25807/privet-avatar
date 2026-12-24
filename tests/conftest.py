@@ -32,6 +32,9 @@ def reset_db(tmp_path):
     settings.proxyapi_api_base = "https://api.proxyapi.ru"
     settings.video_model = "google/veo-3.1-lite"
     settings.video_output_duration_seconds = 8
+    settings.video_preview_duration_seconds = 4
+    settings.video_full_clip_duration_seconds = 8
+    settings.video_full_clip_count = 1
     settings.video_output_resolution = "720p"
     settings.video_generate_audio = True
     settings.order_price_minor_units = 49000

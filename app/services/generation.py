@@ -1,6 +1,7 @@
 import logging
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from threading import Lock, Thread
 from uuid import uuid4
 
@@ -11,8 +12,11 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.config import settings
 from app.db import SessionLocal
 from app.models import GenerationJob
+from app.services.speech_split import split_spoken_segments
+from app.services.veo_prompt import build_veo_speech_prompt, clip_duration_for_kind
 from app.services.video_providers import VideoHandle, VideoProvider, VideoRequest, get_video_provider
-from app.services.video_storage import public_video_url, save_video_bytes
+from app.services.video_stitch import stitch_mp4_clips
+from app.services.video_storage import job_file_path, public_video_url, save_video_bytes, storage_dir
 
 logger = logging.getLogger(__name__)
 
@@ -200,10 +204,13 @@ class GenerationService:
 
             provider = self._provider()
             try:
-                handle = self._submit_or_resume(db, row, provider, text)
-                if handle.status != "done":
-                    handle = self._poll_until_done(provider, handle)
-                result_url, local_path = self._persist_if_needed(job_id, provider, handle)
+                if self._should_stitch_full(provider, row.kind):
+                    result_url, local_path = self._render_stitched_full(row, provider, text)
+                else:
+                    handle = self._submit_or_resume(db, row, provider, text)
+                    if handle.status != "done":
+                        handle = self._poll_until_done(provider, handle)
+                    result_url, local_path = self._persist_if_needed(job_id, provider, handle)
                 row.status = "done"
                 row.result_url = result_url
                 row.error = None
@@ -221,6 +228,27 @@ class GenerationService:
         finally:
             db.close()
 
+    def _should_stitch_full(self, provider: VideoProvider, kind: str) -> bool:
+        return provider.name == "proxyapi" and kind == "full" and settings.video_full_clip_count > 1
+
+    def _prompt_for_provider(
+        self,
+        provider: VideoProvider,
+        text: str,
+        avatar_id: str | None,
+        *,
+        clip_index: int = 0,
+        clip_count: int = 1,
+    ) -> str:
+        if provider.name != "proxyapi":
+            return text
+        return build_veo_speech_prompt(
+            text,
+            avatar_id,
+            clip_index=clip_index,
+            clip_count=clip_count,
+        )
+
     def _submit_or_resume(
         self,
         db: Session,
@@ -231,11 +259,13 @@ class GenerationService:
         if row.provider_job_id:
             return provider.get_status(row.provider_job_id)
 
+        duration = clip_duration_for_kind(row.kind) if provider.name == "proxyapi" else None
         request = VideoRequest(
-            text=text,
+            text=self._prompt_for_provider(provider, text, row.avatar_id),
             kind=row.kind,
             avatar_id=row.avatar_id,
             voice_id=row.voice_id,
+            duration_seconds=duration,
         )
         handle = provider.submit(request)
         row.provider_job_id = handle.provider_job_id
@@ -244,6 +274,81 @@ class GenerationService:
         if handle.status == "failed":
             raise RuntimeError(handle.error or "provider failed")
         return handle
+
+    def _render_one_clip(
+        self,
+        provider: VideoProvider,
+        *,
+        text: str,
+        kind: str,
+        avatar_id: str | None,
+        voice_id: str | None,
+        clip_index: int,
+        clip_count: int,
+    ) -> bytes:
+        duration = clip_duration_for_kind(kind) if provider.name == "proxyapi" else None
+        request = VideoRequest(
+            text=self._prompt_for_provider(
+                provider,
+                text,
+                avatar_id,
+                clip_index=clip_index,
+                clip_count=clip_count,
+            ),
+            kind=kind,
+            avatar_id=avatar_id,
+            voice_id=voice_id,
+            duration_seconds=duration,
+        )
+        handle = provider.submit(request)
+        if handle.status == "failed":
+            raise RuntimeError(handle.error or f"provider failed on clip {clip_index + 1}")
+        if handle.status != "done":
+            handle = self._poll_until_done(provider, handle)
+        data = provider.download(handle)
+        if not data:
+            raise RuntimeError(f"provider returned empty video for clip {clip_index + 1}")
+        return data
+
+    def _render_stitched_full(
+        self,
+        row: GenerationJob,
+        provider: VideoProvider,
+        text: str,
+    ) -> tuple[str, str]:
+        clip_count = max(int(settings.video_full_clip_count), 1)
+        segments = split_spoken_segments(text, clip_count)
+        clip_paths: list[Path] = []
+        work_dir = storage_dir()
+        try:
+            for index, segment in enumerate(segments):
+                try:
+                    data = self._render_one_clip(
+                        provider,
+                        text=segment,
+                        kind="full",
+                        avatar_id=row.avatar_id,
+                        voice_id=row.voice_id,
+                        clip_index=index,
+                        clip_count=clip_count,
+                    )
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"full video clip {index + 1} of {clip_count} failed: {exc}"
+                    ) from exc
+                clip_path = work_dir / f"{row.id}.clip{index}.mp4"
+                clip_path.write_bytes(data)
+                clip_paths.append(clip_path)
+
+            output = job_file_path(row.id)
+            stitch_mp4_clips(clip_paths, output)
+            return public_video_url(row.id), str(output)
+        finally:
+            for path in clip_paths:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("clip_cleanup_failed", extra={"path": str(path)})
 
     def _poll_until_done(self, provider: VideoProvider, handle: VideoHandle) -> VideoHandle:
         poll_start = time.time()

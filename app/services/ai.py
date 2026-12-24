@@ -54,17 +54,23 @@ def _word_count(text: str) -> int:
     return len((text or "").split())
 
 
-def _quality_issues(text: str, preferred_name: str) -> list[str]:
+def _quality_issues(text: str, preferred_name: str, is_preview: bool = False) -> list[str]:
     issues: list[str] = []
     if not text.strip():
         return ["пустой текст"]
     if _looks_like_marketing(text):
         issues.append("убери сервисные/продающие фразы (например, «если хотите…»)")
     wc = _word_count(text)
-    if wc < 40:
-        issues.append(f"текст слишком короткий ({wc} слов) — нужно минимум 50 слов, четыре блока")
-    if wc > 130:
-        issues.append(f"текст слишком длинный ({wc} слов) — сократи до 70–120 слов")
+    if is_preview:
+        if wc < 6:
+            issues.append(f"превью слишком короткое ({wc} слов) — нужно 6–10 слов, один хук")
+        if wc > 12:
+            issues.append(f"превью слишком длинное ({wc} слов) — сократи до 6–10 слов")
+    else:
+        if wc < 25:
+            issues.append(f"текст слишком короткий ({wc} слов) — нужно 25–38 слов, 2–3 ясных предложения")
+        if wc > 38:
+            issues.append(f"текст слишком длинный ({wc} слов) — сократи до 25–38 слов (~16 секунд речи)")
     if preferred_name:
         first = _first_sentence(text).lower()
         if preferred_name.lower() not in first:
@@ -165,7 +171,7 @@ class AiService:
                 text = _apply_quality_fixes(text)
                 if has_forbidden_content(text):
                     text = apply_safe_constraints(text)
-                issues = _quality_issues(text, preferred_name)
+                issues = _quality_issues(text, preferred_name, is_preview=is_preview)
                 if issues:
                     correction = "Исправь текст строго по правилам. " + " ".join(issues) + "."
                     text2 = self._generate_openai(
@@ -209,75 +215,46 @@ class AiService:
                 return male
             return neutral or male
 
-        # Build a greeting opener
-        # For fun/warm: open with name, then don't repeat in core body
-        # For formal: skip casual opener, use address in core
         is_formal = any(k in style for k in ["официал", "делов", "formal"])
-        if is_formal:
-            opener = ""
-            address = f"{person}," if has_name else "Уважаемый коллега,"
-        elif has_name:
-            opener = f"Привет, {person}!"
-            address = ""   # name already used in opener
-        else:
-            opener = "Привет!"
-            address = "Дорогой друг,"
-
-        # addr_prefix: used at start of a sentence when opener didn't already say the name
-        addr_prefix = f"{address} " if address else ""
-
-        # Style-aware core lines
-        if any(k in style for k in ["юмор", "fun", "смеш", "дерзк", "прикол"]):
-            core = (
-                f"{addr_prefix}Знаешь, ты из тех людей, "
-                "которые делают любой день лучше просто своим появлением. "
-                f"Так что с {occasion} — и пусть всё складывается только в твою пользу!"
-            )
-            closing = f"Так {g('рад', 'рада')} поздравить тебя! Радости, энергии и побольше поводов смеяться!"
-        elif any(k in style for k in ["официал", "делов", "formal"]):
-            if recipient_type == "coworker":
-                core = (
-                    f"{addr_prefix}примите искренние поздравления по случаю {occasion}. "
-                    "Ваш профессионализм и вклад в общее дело трудно переоценить. "
-                    f"{g('Уверен', 'Уверена')}, что впереди вас ждут новые интересные задачи и заслуженные успехи."
-                )
-                closing = "Желаем крепкого здоровья, уверенности и новых профессиональных вершин."
-            else:
-                core = (
-                    f"{addr_prefix}от всей души поздравляем с {occasion}. "
-                    "Пусть этот день принесёт вам радость, тепло и хорошее настроение."
-                )
-                closing = "Здоровья, благополучия и успехов во всём!"
-        else:
-            # warm — default
-            if recipient_type == "coworker":
-                core = (
-                    f"{addr_prefix}поздравляю с {occasion}! "
-                    f"Так {g('рад', 'рада')} за тебя — это заслуженное признание твоего труда. "
-                    "Ты классный человек и отличный специалист."
-                )
-                closing = "Пусть всё задуманное обязательно сбудется, а каждый день приносит только хорошее!"
-            else:
-                core = (
-                    f"{addr_prefix}поздравляю с {occasion}! "
-                    "Пусть рядом будут люди, которых любишь, "
-                    "а этот день останется в памяти как один из самых тёплых."
-                )
-                closing = "Здоровья, радости и всего самого лучшего тебе!"
-
-        # Capitalise first letter of each sentence fragment so joins look clean.
-        if core:
-            core = core[0].upper() + core[1:]
-
-        def _join(*parts: str) -> str:
-            return " ".join(p.strip() for p in parts if p.strip())
+        is_fun = any(k in style for k in ["юмор", "fun", "смеш", "дерзк", "прикол"])
 
         if is_preview:
-            return _join(opener, core, closing)
-        return _join(
-            opener, core,
-            "Это поздравление — специально для тебя, с личными акцентами и нужным настроением.",
-            closing,
+            if is_formal and has_name:
+                return f"{person}, поздравляем вас с {occasion}!"
+            if is_formal:
+                return f"Поздравляем вас с {occasion} от всей души!"
+            if has_name:
+                return f"Привет, {person}! Поздравляю тебя с {occasion}!"
+            return f"Привет! Поздравляю тебя с {occasion}!"
+
+        if is_formal:
+            address = person if has_name else "Уважаемый коллега"
+            if recipient_type == "coworker":
+                return (
+                    f"{address}, примите искренние поздравления по случаю {occasion}. "
+                    f"{g('Уверен', 'Уверена', 'Мы уверены')}, ваш вклад в общее дело трудно переоценить. "
+                    "Пусть впереди будут новые задачи, спокойная уверенность и заслуженные успехи."
+                )
+            return (
+                f"{address}, от всей души поздравляем вас с {occasion}. "
+                "Пусть этот день принесёт радость, тепло и спокойную уверенность. "
+                "Благополучия, светлых планов и новых добрых встреч вам."
+            )
+        if is_fun:
+            hello = f"Привет, {person}!" if has_name else "Привет!"
+            return (
+                f"{hello} Ты из тех людей, кто делает любой день намного лучше просто своим появлением. "
+                f"С {occasion} — радости, энергии и побольше поводов искренне смеяться!"
+            )
+        hello = f"Привет, {person}!" if has_name else "Привет!"
+        if recipient_type == "coworker":
+            return (
+                f"{hello} Поздравляю с {occasion} — так {g('рад', 'рада')} за тебя и за твой честный труд. "
+                "Пусть задуманное обязательно сбывается, а каждый день приносит только хорошее."
+            )
+        return (
+            f"{hello} От души поздравляю тебя с {occasion} — пусть рядом будут люди, которых ты любишь. "
+            "Пусть этот день останется тёплым, светлым и по-настоящему твоим."
         )
 
     def _generate_openai(
@@ -305,7 +282,11 @@ class AiService:
             avatar_type=avatar_type,
             narrator_gender=narrator_gender,
         )
-        user_prompt = PREVIEW_PROMPT_TEMPLATE if is_preview else "Сделай полную версию поздравления по тем же правилам."
+        user_prompt = (
+            PREVIEW_PROMPT_TEMPLATE
+            if is_preview
+            else "Сделай полную версию поздравления: 25–38 слов, 2–3 ясных предложения, около 16 секунд устной русской речи."
+        )
         if extra_user_instruction:
             user_prompt = f"{user_prompt}\n\n{extra_user_instruction}"
         # Do NOT repeat description/recipient/occasion here — they are already in the system prompt.

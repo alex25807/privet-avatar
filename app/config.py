@@ -20,6 +20,11 @@ class Settings(BaseSettings):
     preview_duration_seconds: int = 7
     full_duration_seconds: int = 35
 
+    # ProxyAPI / Veo clip lengths. Veo 3.1 Lite accepts only 4, 6, or 8 seconds.
+    video_preview_duration_seconds: int = 4
+    video_full_clip_duration_seconds: int = 8
+    video_full_clip_count: int = 2
+
     # Unified order price in kopecks (490 RUB).
     order_price_minor_units: int = 49000
 
@@ -48,7 +53,7 @@ class Settings(BaseSettings):
     video_create_path: str = "/v2/video/generate"
     video_status_path: str = "/v1/video_status.get?video_id={video_id}"
     video_poll_interval_seconds: float = 2.0
-    video_poll_timeout_seconds: int = 120
+    video_poll_timeout_seconds: int = 300
 
     # Shared output settings for text-to-video providers (ProxyAPI / Veo / Omni).
     video_model: str = "google/veo-3.1-lite"

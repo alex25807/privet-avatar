@@ -199,7 +199,7 @@ def test_persisting_provider_stores_local_file_and_serves_it(client, db_session)
 def test_proxyapi_provider_submit_poll_download(monkeypatch):
     settings.proxyapi_api_key = "proxy-test-key"
     settings.video_model = "google/veo-3.1-fast"
-    settings.video_output_duration_seconds = 6
+    settings.video_full_clip_duration_seconds = 6
     settings.video_output_resolution = "720p"
 
     calls: list[tuple[str, str]] = []

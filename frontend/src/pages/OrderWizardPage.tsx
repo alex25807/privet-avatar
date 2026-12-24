@@ -194,11 +194,10 @@ export const OrderWizardPage = () => {
   const [voiceQuery, setVoiceQuery] = useState("");
   const [voiceFilter, setVoiceFilter] = useState<"all" | "male" | "female">("all");
   const [assetsInfo, setAssetsInfo] = useState<string | null>(null);
-  const [refreshTick, setRefreshTick] = useState(0);
-  const [previewElapsedSeconds, setPreviewElapsedSeconds] = useState(0);
+  const [, setRefreshTick] = useState(0);
+  const [, setPreviewElapsedSeconds] = useState(0);
   const [fullElapsedSeconds, setFullElapsedSeconds] = useState(0);
-  const [previewMediaReady, setPreviewMediaReady] = useState(false);
-  const [previewVideoError, setPreviewVideoError] = useState(false);
+  const [, setPreviewMediaReady] = useState(false);
   // OpenAI TTS state
   const [ttsAudioUrl, setTtsAudioUrl] = useState<string | null>(null);
   const [ttsLoading, setTtsLoading] = useState(false);
@@ -491,7 +490,6 @@ export const OrderWizardPage = () => {
     return () => window.clearInterval(timer);
   }, [loading, paymentStarted, step]);
 
-  const previewEta = Math.max(1, 8 - previewElapsedSeconds);
   const previewNarrative = demoNarrativeByAvatar[draft.avatar] ?? {
     before: "До: обычный текст без эффекта личного видеопоздравления.",
     after: "После: персональное видео с выбранным аватаром и голосом."

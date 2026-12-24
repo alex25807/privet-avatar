@@ -94,6 +94,15 @@ def check() -> Tuple[list[str], list[str], list[str]]:
             ok.append("PROXYAPI_API_KEY: set for proxyapi")
         model = get_env("VIDEO_MODEL", env_file) or "google/veo-3.1-lite"
         ok.append(f"VIDEO_MODEL: {model}")
+        preview_s = get_env("VIDEO_PREVIEW_DURATION_SECONDS", env_file) or "4"
+        full_s = get_env("VIDEO_FULL_CLIP_DURATION_SECONDS", env_file) or "8"
+        for label, raw in (("VIDEO_PREVIEW_DURATION_SECONDS", preview_s), ("VIDEO_FULL_CLIP_DURATION_SECONDS", full_s)):
+            if raw not in {"4", "6", "8"}:
+                errors.append(f"{label}: Veo accepts only 4, 6, or 8 seconds (got {raw})")
+            else:
+                ok.append(f"{label}: {raw}")
+        clip_count = get_env("VIDEO_FULL_CLIP_COUNT", env_file) or "2"
+        ok.append(f"VIDEO_FULL_CLIP_COUNT: {clip_count}")
     elif video_provider == "demo":
         warnings.append("VIDEO_PROVIDER=demo, rendering uses the explicit demo catalog")
     else:

@@ -1,0 +1,32 @@
+# Secrets & env
+.env
+.env.*
+!.env.example
+
+# Logs & local databases
+*.log
+*.err
+*.db
+*.sqlite
+*.sqlite3
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Frontend
+frontend/node_modules/
+node_modules/
+frontend/dist/
+frontend/.vite/
+playwright-report/
+test-results/
+
+# OS
+.DS_Store
+Thumbs.db

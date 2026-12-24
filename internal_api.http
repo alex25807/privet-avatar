@@ -1,0 +1,38 @@
+@host = http://localhost:8000
+
+### start preview
+POST {{host}}/internal/video/preview
+Content-Type: application/json
+
+{
+  "order_id": 1,
+  "text": "Preview text for avatar video"
+}
+
+### get preview status
+GET {{host}}/internal/video/preview/{{preview_job_id}}
+
+### start full
+POST {{host}}/internal/video/full
+Content-Type: application/json
+
+{
+  "order_id": 1,
+  "text": "Full text for avatar video"
+}
+
+### get full status
+GET {{host}}/internal/video/full/{{full_job_id}}
+
+### get order snapshot
+GET {{host}}/internal/orders/1
+
+### update order from generator
+POST {{host}}/internal/orders/1/status
+Content-Type: application/json
+
+{
+  "kind": "preview",
+  "status": "done",
+  "result_url": "https://cdn.local/preview.mp4"
+}

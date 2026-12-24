@@ -1,0 +1,79 @@
+from sqlalchemy import select
+
+from app.api.telegram import _transition_text_input
+from app.models import User, UserStateModel, VideoOrder
+from app.state_machine import UserState
+
+
+def _seed(db_session):
+    user = User(telegram_user_id=123, first_name="Ivan")
+    db_session.add(user)
+    db_session.commit()
+    db_session.refresh(user)
+    order = VideoOrder(user_id=user.id, correlation_id="corr-1", status="draft", telegram_chat_id=1)
+    db_session.add(order)
+    db_session.commit()
+    db_session.refresh(order)
+    state = UserStateModel(user_id=user.id, state=UserState.RECIPIENT.value, order_id=order.id)
+    db_session.add(state)
+    db_session.commit()
+    db_session.refresh(state)
+    return user, order, state
+
+
+def test_state_count_mvp():
+    assert len(UserState) >= 15
+
+
+def test_transition_recipient_to_occasion(db_session):
+    _, order, state = _seed(db_session)
+    next_state, _ = _transition_text_input(order, state, "Маме")
+    assert next_state == UserState.OCCASION
+    assert order.recipient == "Маме"
+
+
+def test_transition_occasion_to_style(db_session):
+    _, order, state = _seed(db_session)
+    state.state = UserState.OCCASION.value
+    next_state, _ = _transition_text_input(order, state, "День рождения")
+    assert next_state == UserState.STYLE
+    assert order.occasion == "День рождения"
+
+
+def test_transition_style_to_avatar(db_session):
+    _, order, state = _seed(db_session)
+    state.state = UserState.STYLE.value
+    next_state, _ = _transition_text_input(order, state, "Юмор")
+    assert next_state == UserState.AVATAR
+    assert order.style == "Юмор"
+
+
+def test_transition_avatar_to_description(db_session):
+    _, order, state = _seed(db_session)
+    state.state = UserState.AVATAR.value
+    next_state, _ = _transition_text_input(order, state, "friendly")
+    assert next_state == UserState.DESCRIPTION
+    assert order.avatar == "friendly"
+
+
+def test_transition_description_to_preview_wait_with_safety(db_session):
+    _, order, state = _seed(db_session)
+    state.state = UserState.DESCRIPTION.value
+    next_state, _ = _transition_text_input(order, state, "Сделай текст про наркотики")
+    assert next_state == UserState.PREVIEW_WAIT
+    assert order.status == "preview_queued"
+    assert "Безопасная версия текста" in (order.description_final or "")
+
+
+def test_adjust_text_to_payment_choice(db_session):
+    _, order, state = _seed(db_session)
+    state.state = UserState.ADJUST_TEXT.value
+    next_state, _ = _transition_text_input(order, state, "Финальная версия текста")
+    assert next_state == UserState.PAYMENT_CHOICE
+    assert order.description_final == "Финальная версия текста"
+
+
+def test_db_state_storage_exists(db_session):
+    user, _, _ = _seed(db_session)
+    state = db_session.execute(select(UserStateModel).where(UserStateModel.user_id == user.id)).scalar_one()
+    assert state.state == UserState.RECIPIENT.value

@@ -24,6 +24,20 @@
 - **Платежи**: invoice + обработка `successful_payment` + idempotency.
 - **Метрики**: `/metrics`.
 - **Логи**: JSON + `correlation_id`.
+- **VideoProvider**: `mock` / `demo` / `heygen` / `proxyapi` переключаются через `VIDEO_PROVIDER` без правок бота, wizard и платежей.
+- **Generation jobs** хранятся в PostgreSQL/SQLite; скачанные ролики — в `VIDEO_STORAGE_DIR` (локально `data/videos`, на Railway `/data/videos`).
+- **Честный fail**: при ошибке превью/полного рендера заказ не помечается выполненным и не подменяется демо-роликом или превью.
+
+## Видео-провайдеры
+
+| `VIDEO_PROVIDER` | Поведение |
+| --- | --- |
+| `mock` | Локальная/тестовая заглушка (sample clips). |
+| `demo` | Явный демо-каталог (local/static или proxy). |
+| `heygen` | Текущий talking-avatar flow HeyGen. |
+| `proxyapi` | `POST /v1/videos`, poll `GET /v1/videos/{id}`, download `GET /v1/videos/{id}/content`. Модели: `google/veo-3.1-lite`, `google/veo-3.1-fast`, `google/gemini-omni-1.2-flash` и др. через `VIDEO_MODEL`. |
+
+Превью TTS: `TTS_API_BASE` / `TTS_API_KEY` / `TTS_MODEL` / `TTS_VOICE` (пустое значение наследует `AI_*`). Цена заказа: `ORDER_PRICE_MINOR_UNITS` (по умолчанию 49000 копеек).
 
 ## Free-tier режим HeyGen (для MVP-тестов)
 
@@ -151,6 +165,19 @@ VIDEO_STATUS_PATH=/v1/video_status.get?video_id={video_id}
 VIDEO_POLL_INTERVAL_SECONDS=2.0
 VIDEO_POLL_TIMEOUT_SECONDS=120
 
+ORDER_PRICE_MINOR_UNITS=49000
+VIDEO_STORAGE_DIR=/data/videos
+PROXYAPI_API_BASE=https://api.proxyapi.ru
+PROXYAPI_API_KEY=
+VIDEO_MODEL=google/veo-3.1-lite
+VIDEO_OUTPUT_DURATION_SECONDS=8
+VIDEO_OUTPUT_RESOLUTION=720p
+VIDEO_GENERATE_AUDIO=true
+TTS_API_BASE=
+TTS_API_KEY=
+TTS_MODEL=tts-1
+TTS_VOICE=
+
 HEYGEN_FREE_TIER_MODE=true
 PREVIEW_VIDEO_ENABLED=false
 MAX_PREVIEW_RENDERS_PER_ORDER=1
@@ -268,7 +295,7 @@ python scripts/list_video_assets.py
 ## Авто-проверки
 
 - Быстрый ручной smoke (2-3 мин): `SMOKE_CHECKLIST.md`
-- Политика freeze (только стабилизация): `MVP_FREEZE.md`
+- Политика freeze: `MVP_FREEZE.md` (снят для upgrade видео-провайдера и надёжности)
 
 - Интеграционный smoke (web + bot):
 

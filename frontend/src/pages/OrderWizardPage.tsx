@@ -348,15 +348,20 @@ export const OrderWizardPage = () => {
       await api.startPreview(orderId);
       const status = await api.pollPreview(orderId);
       if (status.preview_status !== "done") {
-        throw new Error("Preview failed");
+        throw new Error(status.error || "Preview failed");
       }
       setPreviewUrl(status.preview_url ?? null);
       setPreviewText(status.preview_text ?? null);
       track("preview_shown", { order_id: orderId, step: "preview", utm });
       setRetryAction({ type: "none" });
-    } catch {
+    } catch (err) {
       previewRequestedRef.current = false;
-      setError("Не удалось сгенерировать превью (провайдер перегружен или временная ошибка). Нажмите «Повторить».");
+      const message = err instanceof Error ? err.message : "";
+      setError(
+        message && /[А-Яа-яЁё]/.test(message)
+          ? message
+          : "Не удалось сгенерировать превью. Пожалуйста, попробуйте позже."
+      );
       setRetryAction({ type: "requestPreview" });
     } finally {
       setLoading(false);
@@ -383,24 +388,39 @@ export const OrderWizardPage = () => {
     }
   };
 
-  const waitForFull = async () => {
+  const waitForFull = async (restart = false) => {
     if (!orderId) return;
     try {
       setLoading(true);
       setError(null);
+      if (restart) {
+        const current = await api.getOrderStatus(orderId);
+        if (
+          current.full_status === "failed" ||
+          current.status === "full_failed" ||
+          current.status === "paid"
+        ) {
+          await api.startFull(orderId);
+        }
+      }
       const status = await api.pollFull(orderId);
       if (status.full_status !== "done") {
-        throw new Error("Full failed");
+        throw new Error(status.error || "Full failed");
       }
       setFullUrl(status.full_url ?? null);
       setFullText(status.full_text ?? status.preview_text ?? null);
-      setIsDemoResult(status.is_demo_result ?? true);
+      setIsDemoResult(status.is_demo_result ?? false);
       setStep("done");
       track("video_ready", { order_id: orderId, step: "done", utm });
       setRetryAction({ type: "none" });
-    } catch {
+    } catch (err) {
       fullRequestedRef.current = false;
-      setError("Готовое видео пока недоступно. Нажмите \"Повторить\".");
+      const message = err instanceof Error ? err.message : "";
+      setError(
+        message && /[А-Яа-яЁё]/.test(message)
+          ? message
+          : "Не удалось сгенерировать видео. Пожалуйста, попробуйте позже."
+      );
       setRetryAction({ type: "waitForFull" });
     } finally {
       setLoading(false);
@@ -426,7 +446,7 @@ export const OrderWizardPage = () => {
         await startPayment();
         break;
       case "waitForFull":
-        await waitForFull();
+        await waitForFull(true);
         break;
       default:
         break;

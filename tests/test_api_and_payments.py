@@ -50,18 +50,30 @@ def test_internal_order_status_update(client, db_session):
     assert response.json()["full_url"] == "https://cdn/full.mp4"
 
 
-def test_generation_retry_to_failed():
-    job = generation_service.start_job(order_id=1, text="__fail__", kind="preview")
+def test_generation_retry_to_failed(db_session):
+    _, order = _seed_order(db_session)
+    job = generation_service.start_job(order_id=order.id, text="__fail__", kind="preview")
     time.sleep(0.4)
     result = generation_service.get_job(job.job_id)
     assert result is not None
     assert result.status == "failed"
+    assert result.result_url is None
+
+
+def test_create_order_uses_unified_price(client, db_session):
+    response = client.post("/api/orders")
+    assert response.status_code == 200
+    order_id = response.json()["order_id"]
+    db_session.expire_all()
+    order = db_session.get(VideoOrder, order_id)
+    assert order is not None
+    assert order.price_minor_units == 49000
 
 
 def test_webhook_start_flow(client, monkeypatch):
     calls = {"messages": 0}
 
-    async def fake_send_message(chat_id: int, text: str):
+    async def fake_send_message(chat_id: int, text: str, **kwargs):
         calls["messages"] += 1
 
     monkeypatch.setattr("app.api.telegram.send_message", fake_send_message)
@@ -89,7 +101,7 @@ def test_webhook_payment_choice(client, db_session, monkeypatch):
     async def fake_send_invoice(**kwargs):
         calls["invoice"] += 1
 
-    async def fake_send_message(chat_id: int, text: str):
+    async def fake_send_message(chat_id: int, text: str, **kwargs):
         return None
 
     monkeypatch.setattr("app.api.telegram.send_invoice", fake_send_invoice)
@@ -112,7 +124,7 @@ def test_successful_payment_idempotent(client, db_session, monkeypatch):
     order.status = "payment_wait"
     db_session.commit()
 
-    async def fake_send_message(chat_id: int, text: str):
+    async def fake_send_message(chat_id: int, text: str, **kwargs):
         return None
 
     monkeypatch.setattr("app.api.telegram.send_message", fake_send_message)

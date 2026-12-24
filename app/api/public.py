@@ -2,32 +2,32 @@ import logging
 import time
 from uuid import uuid4
 
+from pathlib import Path
+
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 import httpx
 
 from app.config import settings
 from app.db import get_db
-from app.models import User, VideoOrder
+from app.models import GenerationJob, User, VideoOrder
 from app.services.demo_catalog import DEMO_VOICES, demo_source_url
 from app.services.ai import ai_service
 from app.services.generation import generation_service
+from app.services.messages import FULL_FAILED_USER_MESSAGE, PREVIEW_FAILED_USER_MESSAGE
+from app.services.tts import resolve_tts_config
 from app.services.video_assets import video_assets_service
+from app.services.video_storage import storage_dir
 from app.state_machine import OrderStatus
 
 logger = logging.getLogger(__name__)
 
-# OpenAI TTS voices: male → onyx (deep), female → nova (warm), neutral → alloy
-_TTS_VOICE_MAP = {
-    "male": "onyx",
-    "female": "nova",
-    "unknown": "alloy",
-}
-
 # Lookup: HeyGen voice_id → gender from demo catalog
 _VOICE_GENDER_MAP: dict[str, str] = {v.id: v.gender for v in DEMO_VOICES}
+
+_PAID_FULL_RETRY_STATUSES = {OrderStatus.PAID.value, OrderStatus.FULL_FAILED.value}
 
 router = APIRouter(prefix="/api", tags=["public-api"])
 
@@ -45,7 +45,7 @@ class UpdateOrderRequest(BaseModel):
     description: str | None = None
 
 
-_DEMO_URL_MARKERS = ("mixkit.co", "assets.mixkit", "demo-media", "demo_proxy")
+_DEMO_URL_MARKERS = ("mixkit.co", "assets.mixkit", "demo-media", "demo_proxy", "samplelib.com")
 
 
 def _is_demo_url(url: str | None) -> bool:
@@ -63,7 +63,8 @@ class OrderStatusResponse(BaseModel):
     preview_text: str | None = None
     full_url: str | None = None
     full_text: str | None = None       # AI-generated text for the full video
-    is_demo_result: bool = False       # True when full_url is a fallback/demo video
+    is_demo_result: bool = False       # True when full_url is a demo/mock catalog clip
+    error: str | None = None
 
 
 class PaymentStartResponse(BaseModel):
@@ -141,7 +142,7 @@ def create_order(db: Session = Depends(get_db)):
         user_id=user.id,
         correlation_id=str(uuid4()),
         status=OrderStatus.DRAFT.value,
-        price_minor_units=49000,
+        price_minor_units=settings.order_price_minor_units,
     )
     db.add(order)
     db.commit()
@@ -197,6 +198,11 @@ def get_order_status(order_id: int, db: Session = Depends(get_db)):
     order = _get_order_or_404(db, order_id)
     _sync_job_state(order)
     db.commit()
+    error = None
+    if order.preview_status == "failed":
+        error = PREVIEW_FAILED_USER_MESSAGE
+    elif order.full_status == "failed":
+        error = FULL_FAILED_USER_MESSAGE
     return OrderStatusResponse(
         order_id=order.id,
         status=order.status,
@@ -207,6 +213,7 @@ def get_order_status(order_id: int, db: Session = Depends(get_db)):
         full_url=order.full_url,
         full_text=order.description_final or order.preview_text,
         is_demo_result=_is_demo_url(order.full_url),
+        error=error,
     )
 
 
@@ -230,7 +237,7 @@ def get_payment_status(order_id: int, db: Session = Depends(get_db)):
 @router.post("/orders/{order_id}/full")
 def start_full(order_id: int, db: Session = Depends(get_db)):
     order = _get_order_or_404(db, order_id)
-    if order.status != OrderStatus.PAID.value:
+    if order.status not in _PAID_FULL_RETRY_STATUSES:
         raise HTTPException(status_code=409, detail="payment required")
     text = ai_service.generate_script(order, is_preview=False)
     order.description_final = text
@@ -273,31 +280,29 @@ def tts_preview(order_id: int, db: Session = Depends(get_db)):
     Returns 200 audio/mpeg so the frontend can play it directly.
     Falls back to 204 No Content when OpenAI TTS is unavailable.
     """
-    if not settings.ai_api_key or settings.ai_provider == "mock":
-        raise HTTPException(status_code=204, detail="tts_not_available")
-
     order = _get_order_or_404(db, order_id)
     text = (order.preview_text or order.description_final or "").strip()
     if not text:
         raise HTTPException(status_code=404, detail="no_preview_text")
 
-    # Choose OpenAI voice based on selected HeyGen voice gender.
     gender = _VOICE_GENDER_MAP.get(order.voice or "", "unknown")
-    oai_voice = _TTS_VOICE_MAP.get(gender, "alloy")
+    tts = resolve_tts_config(gender)
+    if not tts:
+        raise HTTPException(status_code=204, detail="tts_not_available")
 
     try:
         headers = {
-            "Authorization": f"Bearer {settings.ai_api_key}",
+            "Authorization": f"Bearer {tts.api_key}",
             "Content-Type": "application/json",
         }
         payload = {
-            "model": "tts-1",
-            "input": text[:500],  # API limit safety
-            "voice": oai_voice,
+            "model": tts.model,
+            "input": text[:500],
+            "voice": tts.voice,
             "speed": 1.0,
         }
         resp = httpx.post(
-            f"{settings.ai_api_base.rstrip('/')}/audio/speech",
+            f"{tts.api_base}/audio/speech",
             headers=headers,
             json=payload,
             timeout=httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0),
@@ -316,6 +321,22 @@ def tts_preview(order_id: int, db: Session = Depends(get_db)):
     except Exception:
         logger.exception("openai_tts_error", extra={"order_id": order_id})
         raise HTTPException(status_code=502, detail="tts_error")
+
+
+@router.get("/videos/{job_id}")
+def serve_generated_video(job_id: str, db: Session = Depends(get_db)):
+    """Serve a locally stored generated video (provider URLs expire)."""
+    job = db.get(GenerationJob, job_id)
+    if not job or job.status != "done" or not job.local_path:
+        raise HTTPException(status_code=404, detail="video not found")
+    path = Path(job.local_path).resolve()
+    try:
+        path.relative_to(storage_dir())
+    except ValueError:
+        raise HTTPException(status_code=404, detail="video not found") from None
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="video not found")
+    return FileResponse(path, media_type="video/mp4", filename=path.name)
 
 
 @router.get("/demo-media/{avatar_id}/{kind}")

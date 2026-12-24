@@ -12,6 +12,7 @@ from app.models import UserStateModel, VideoOrder
 from app.services.ai import ai_service
 from app.services.demo_catalog import DEMO_AVATARS, DEMO_VOICES
 from app.services.generation import generation_service
+from app.services.messages import FULL_FAILED_USER_MESSAGE, PREVIEW_FAILED_USER_MESSAGE
 from app.services.moderation import apply_safe_constraints, has_forbidden_content
 from app.services.orders import ensure_user_state, get_active_or_create_order, get_or_create_user, set_user_state
 from app.services.telegram import (
@@ -275,8 +276,8 @@ async def _notify_when_ready(chat_id: int, order_id: int, job_id: str, user_id: 
                     db.commit()
                     await send_message(
                         chat_id,
-                        "😔 Не удалось сгенерировать превью. Попробуем ещё раз?\n"
-                        "Опишите получателя заново.",
+                        f"{PREVIEW_FAILED_USER_MESSAGE}\n"
+                        "Опишите получателя заново или напишите «повторить».",
                     )
                 else:
                     order.full_status = "failed"
@@ -284,7 +285,7 @@ async def _notify_when_ready(chat_id: int, order_id: int, job_id: str, user_id: 
                     db.commit()
                     await send_message(
                         chat_id,
-                        "😔 Не удалось сгенерировать видео. Напишите /start чтобы начать заново.",
+                        f"{FULL_FAILED_USER_MESSAGE}\nНапишите «повторить», когда будете готовы.",
                     )
                 return
         except Exception:
@@ -308,6 +309,22 @@ def _start_notify_task(chat_id: int, order_id: int, job_id: str, user_id: int, k
 
 
 # ── Launch preview helper ─────────────────────────────────────────────────────
+
+def _launch_full(order: VideoOrder, user_id: int, chat_id: int, db: Session) -> None:
+    """Start paid full-video generation without creating a new charge."""
+    text_for_full = ai_service.generate_script(order, is_preview=False)
+    order.description_final = text_for_full
+    full_job = generation_service.start_job(
+        order.id, text_for_full, kind="full",
+        avatar_id=order.avatar, voice_id=order.voice,
+    )
+    order.full_job_id = full_job.job_id
+    order.full_status = "queued"
+    order.status = OrderStatus.FULL_QUEUED.value
+    set_user_state(db, user_id, UserState.FULL_WAIT, order.id)
+    db.commit()
+    _start_notify_task(chat_id, order.id, full_job.job_id, user_id, "full")
+
 
 def _launch_preview(order: VideoOrder, user_id: int, chat_id: int, db: Session) -> None:
     """Generate preview text, start job, schedule notify task."""
@@ -571,26 +588,32 @@ async def telegram_webhook(
         order.payment_event_idempotency = idempotency_key
         order.status = OrderStatus.PAID.value
         payment_conversion.inc()
-        text_for_full = ai_service.generate_script(order, is_preview=False)
-        full_job = generation_service.start_job(
-            order.id, text_for_full, kind="full",
-            avatar_id=order.avatar, voice_id=order.voice,
-        )
-        order.full_job_id = full_job.job_id
-        order.full_status = "queued"
-        order.status = OrderStatus.FULL_QUEUED.value
-        set_user_state(db, user.id, UserState.FULL_WAIT, order.id)
         db.commit()
         await send_message(
             chat_id,
             "✅ Оплата подтверждена! Запускаю финальную генерацию — 1–5 минут.\n"
             "Пришлю ссылку как только будет готово 🎬"
         )
-        _start_notify_task(chat_id, order.id, full_job.job_id, user.id, "full")
+        _launch_full(order, user.id, chat_id, db)
         return {"ok": True}
 
     low = text.lower()
     current_state = UserState(state_model.state)
+
+    if low in {"повторить", "retry", "ещё раз", "еще раз"}:
+        if order.status == OrderStatus.FULL_FAILED.value or order.full_status == "failed":
+            await send_message(chat_id, "⏳ Запускаю генерацию ещё раз. Напишу, как будет готово.")
+            _launch_full(order, user.id, chat_id, db)
+            return {"ok": True}
+        if order.status == OrderStatus.PREVIEW_FAILED.value or (
+            current_state == UserState.PREVIEW_WAIT and order.preview_status == "failed"
+        ):
+            order.preview_job_id = None
+            order.preview_status = None
+            db.commit()
+            await send_message(chat_id, "⏳ Запускаю превью ещё раз.")
+            _launch_preview(order, user.id, chat_id, db)
+            return {"ok": True}
 
     # ── /start ────────────────────────────────────────────────────────────────
     if low == "/start":
@@ -665,7 +688,7 @@ async def telegram_webhook(
                 db.commit()
                 await send_message(
                     chat_id,
-                    "😔 Превью не удалось сгенерировать. Попробуйте ещё раз — опишите снова.",
+                    f"{PREVIEW_FAILED_USER_MESSAGE}\nОпишите получателя заново или напишите «повторить».",
                 )
                 set_user_state(db, user.id, UserState.DESCRIPTION, order.id)
                 db.commit()
@@ -683,7 +706,10 @@ async def telegram_webhook(
             order.full_status = "failed"
             order.status = OrderStatus.FULL_FAILED.value
             db.commit()
-            await send_message(chat_id, "😔 Не удалось сгенерировать финальное видео. Напишите /start для нового заказа.")
+            await send_message(
+                chat_id,
+                f"{FULL_FAILED_USER_MESSAGE}\nНапишите «повторить», когда будете готовы.",
+            )
             return {"ok": True}
         order.full_status = "done"
         order.full_url = job.result_url

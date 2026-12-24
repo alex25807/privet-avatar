@@ -51,13 +51,38 @@ class VideoOrder(Base):
     telegram_chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     telegram_invoice_payload: Mapped[str | None] = mapped_column(String(256), nullable=True)
     payment_event_idempotency: Mapped[str | None] = mapped_column(String(128), unique=True, nullable=True)
-    price_minor_units: Mapped[int] = mapped_column(Integer, default=29900, nullable=False)
+    price_minor_units: Mapped[int] = mapped_column(Integer, default=49000, nullable=False)
+    generation_jobs: Mapped[list["GenerationJob"]] = relationship("GenerationJob", back_populates="order")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
     )
 
     user: Mapped[User] = relationship("User", back_populates="orders")
+
+
+class GenerationJob(Base):
+    __tablename__ = "generation_jobs"
+    __table_args__ = (Index("ix_generation_jobs_order_id_created_at", "order_id", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("video_orders.id"), index=True, nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), index=True, default="queued", nullable=False)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False, default="mock")
+    provider_job_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    result_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    local_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    avatar_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    voice_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    order: Mapped["VideoOrder"] = relationship("VideoOrder", back_populates="generation_jobs")
 
 
 class UserStateModel(Base):

@@ -5,9 +5,14 @@ from threading import Lock, Thread
 from uuid import uuid4
 
 import httpx
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import settings
-from app.services.demo_catalog import demo_media_exists, demo_media_url, demo_proxy_url, pick_demo_avatar
+from app.db import SessionLocal
+from app.models import GenerationJob
+from app.services.video_providers import VideoHandle, VideoProvider, VideoRequest, get_video_provider
+from app.services.video_storage import public_video_url, save_video_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -24,39 +29,139 @@ class JobResult:
     voice_id: str | None = None
 
 
-class InMemoryGenerationService:
-    def __init__(self) -> None:
-        self.jobs: dict[str, JobResult] = {}
+def _is_rate_limited(exc: BaseException) -> bool:
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        return exc.response.status_code == 429
+    return "429" in str(exc)
+
+
+def _to_result(row: GenerationJob) -> JobResult:
+    return JobResult(
+        job_id=row.id,
+        order_id=row.order_id,
+        kind=row.kind,
+        status=row.status,
+        result_url=row.result_url,
+        error=row.error,
+        avatar_id=row.avatar_id,
+        voice_id=row.voice_id,
+    )
+
+
+class GenerationService:
+    def __init__(
+        self,
+        session_factory: sessionmaker | None = None,
+        provider: VideoProvider | None = None,
+    ) -> None:
+        self._session_factory = session_factory
+        self._provider_override = provider
         self._lock = Lock()
+        self._in_flight: set[str] = set()
+
+    def _session(self) -> Session:
+        factory = self._session_factory or SessionLocal
+        return factory()
+
+    def _provider(self) -> VideoProvider:
+        return self._provider_override or get_video_provider()
 
     def get_preview_url_for_order(self, order_id: int) -> str | None:
-        """Return the result_url from any completed preview job for this order."""
-        with self._lock:
-            for job in self.jobs.values():
-                if job.order_id == order_id and job.kind == "preview" and job.status == "done" and job.result_url:
-                    return job.result_url
-        return None
+        db = self._session()
+        try:
+            row = db.execute(
+                select(GenerationJob)
+                .where(
+                    GenerationJob.order_id == order_id,
+                    GenerationJob.kind == "preview",
+                    GenerationJob.status == "done",
+                    GenerationJob.result_url.isnot(None),
+                )
+                .order_by(GenerationJob.created_at.desc())
+            ).scalars().first()
+            return row.result_url if row else None
+        finally:
+            db.close()
 
-    def start_job(self, order_id: int, text: str, kind: str, avatar_id: str | None = None, voice_id: str | None = None) -> JobResult:
+    def start_job(
+        self,
+        order_id: int,
+        text: str,
+        kind: str,
+        avatar_id: str | None = None,
+        voice_id: str | None = None,
+    ) -> JobResult:
         job_id = str(uuid4())
-        job = JobResult(
-            job_id=job_id,
-            order_id=order_id,
-            kind=kind,
-            status="queued",
-            avatar_id=avatar_id,
-            voice_id=voice_id,
-        )
-        with self._lock:
-            self.jobs[job_id] = job
+        db = self._session()
+        try:
+            row = GenerationJob(
+                id=job_id,
+                order_id=order_id,
+                kind=kind,
+                status="queued",
+                provider=self._provider().name,
+                text=text,
+                avatar_id=avatar_id,
+                voice_id=voice_id,
+            )
+            db.add(row)
+            db.commit()
+            db.refresh(row)
+            result = _to_result(row)
+        finally:
+            db.close()
 
-        worker = Thread(target=self._process_job_with_retry, args=(job_id, text), daemon=True)
-        worker.start()
-        return job
+        self._spawn(job_id, text)
+        return result
 
     def get_job(self, job_id: str) -> JobResult | None:
+        db = self._session()
+        try:
+            row = db.get(GenerationJob, job_id)
+            return _to_result(row) if row else None
+        finally:
+            db.close()
+
+    def resume_incomplete_jobs(self) -> int:
+        """Re-spawn workers for jobs that survived a process restart."""
+        db = self._session()
+        try:
+            rows = (
+                db.execute(
+                    select(GenerationJob).where(GenerationJob.status.in_(("queued", "processing")))
+                )
+                .scalars()
+                .all()
+            )
+            pending = [(row.id, row.text or "") for row in rows]
+        except Exception:
+            logger.exception("resume_incomplete_jobs_query_failed")
+            return 0
+        finally:
+            db.close()
+
+        for job_id, text in pending:
+            self._spawn(job_id, text)
+        if pending:
+            logger.warning("generation_jobs_resumed", extra={"count": len(pending)})
+        return len(pending)
+
+    def _spawn(self, job_id: str, text: str) -> None:
         with self._lock:
-            return self.jobs.get(job_id)
+            if job_id in self._in_flight:
+                return
+            self._in_flight.add(job_id)
+        worker = Thread(target=self._run_job, args=(job_id, text), daemon=True)
+        worker.start()
+
+    def _run_job(self, job_id: str, text: str) -> None:
+        try:
+            self._process_job_with_retry(job_id, text)
+        except Exception:
+            logger.exception("generation_worker_crashed", extra={"job_id": job_id})
+        finally:
+            with self._lock:
+                self._in_flight.discard(job_id)
 
     def _process_job_with_retry(self, job_id: str, text: str) -> None:
         attempts = settings.generation_retry_attempts + 1
@@ -65,203 +170,106 @@ class InMemoryGenerationService:
             if success:
                 return
             if attempt < attempts - 1:
-                delay = 15.0 if rate_limited else settings.generation_retry_delay_seconds
+                delay = (
+                    settings.generation_rate_limit_retry_seconds
+                    if rate_limited
+                    else settings.generation_retry_delay_seconds
+                )
                 time.sleep(delay)
 
+    def _mark_failed(self, db: Session, row: GenerationJob, error: str) -> None:
+        row.status = "failed"
+        row.error = error
+        row.result_url = None
+        db.commit()
+
     def _process_once(self, job_id: str, text: str) -> tuple[bool, bool]:
-        """Return (success, rate_limited)."""
-        with self._lock:
-            job = self.jobs[job_id]
-            job.status = "processing"
+        db = self._session()
+        try:
+            row = db.get(GenerationJob, job_id)
+            if not row:
+                logger.error("generation_job_missing", extra={"job_id": job_id})
+                return True, False
 
-        time.sleep(0.05)
-        if settings.generation_fail_keyword and settings.generation_fail_keyword in text:
-            with self._lock:
-                job.status = "failed"
-                job.error = "generation service failed"
-            return False, False
+            row.status = "processing"
+            db.commit()
 
-        if settings.video_provider == "heygen" and settings.video_api_key:
+            if settings.generation_fail_keyword and settings.generation_fail_keyword in text:
+                self._mark_failed(db, row, "generation service failed")
+                return False, False
+
+            provider = self._provider()
             try:
-                result_url = self._render_with_heygen(job.kind, text, job.avatar_id, job.voice_id)
+                handle = self._submit_or_resume(db, row, provider, text)
+                if handle.status != "done":
+                    handle = self._poll_until_done(provider, handle)
+                result_url, local_path = self._persist_if_needed(job_id, provider, handle)
+                row.status = "done"
+                row.result_url = result_url
+                row.error = None
+                if local_path:
+                    row.local_path = local_path
+                db.commit()
+                return True, False
             except Exception as exc:
-                logger.exception("video_provider_failed", extra={"job_id": job_id, "kind": job.kind})
-                rate_limited = "429" in str(exc)
+                logger.exception(
+                    "video_provider_failed",
+                    extra={"job_id": job_id, "kind": row.kind, "provider": provider.name},
+                )
+                self._mark_failed(db, row, str(exc))
+                return False, _is_rate_limited(exc)
+        finally:
+            db.close()
 
-                # For full videos: fall back to approved preview.
-                if job.kind == "full":
-                    fallback = self.get_preview_url_for_order(job.order_id)
-                    if fallback:
-                        logger.warning("full_video_failed_using_preview_fallback", extra={"job_id": job_id})
-                        with self._lock:
-                            job.status = "done"
-                            job.result_url = fallback
-                        return True, False
+    def _submit_or_resume(
+        self,
+        db: Session,
+        row: GenerationJob,
+        provider: VideoProvider,
+        text: str,
+    ) -> VideoHandle:
+        if row.provider_job_id:
+            return provider.get_status(row.provider_job_id)
 
-                # For preview on 429: use demo proxy so user still sees something.
-                if rate_limited and job.kind == "preview":
-                    selected = pick_demo_avatar(job.avatar_id)
-                    demo_url = (
-                        demo_media_url(selected.preview_file)
-                        if demo_media_exists(selected.preview_file)
-                        else demo_proxy_url(selected.id, "preview")
-                    )
-                    logger.warning(
-                        "preview_rate_limited_using_demo_fallback",
-                        extra={"job_id": job_id, "demo_url": demo_url},
-                    )
-                    with self._lock:
-                        job.status = "done"
-                        job.result_url = demo_url
-                        job.error = "rate_limited_demo_fallback"
-                    return True, False
+        request = VideoRequest(
+            text=text,
+            kind=row.kind,
+            avatar_id=row.avatar_id,
+            voice_id=row.voice_id,
+        )
+        handle = provider.submit(request)
+        row.provider_job_id = handle.provider_job_id
+        row.provider = provider.name
+        db.commit()
+        if handle.status == "failed":
+            raise RuntimeError(handle.error or "provider failed")
+        return handle
 
-                with self._lock:
-                    job.status = "failed"
-                    job.error = str(exc)
-                return False, rate_limited
-        else:
-            if settings.video_provider == "demo":
-                selected = pick_demo_avatar(job.avatar_id)
-                if job.kind == "preview":
-                    filename = selected.preview_file
-                else:
-                    filename = selected.full_file
-                # Prefer local checked asset, fallback to backend proxy URL.
-                if demo_media_exists(filename):
-                    result_url = demo_media_url(filename)
-                else:
-                    result_url = demo_proxy_url(selected.id, job.kind)
-            else:
-                # Mock fallback if demo catalog/provider is not enabled.
-                if job.kind == "preview":
-                    result_url = "https://samplelib.com/lib/preview/mp4/sample-5s.mp4"
-                else:
-                    result_url = "https://samplelib.com/lib/preview/mp4/sample-20s.mp4"
-
-        with self._lock:
-            job.status = "done"
-            job.result_url = result_url
-            job.error = None
-        return True, False
-
-    @staticmethod
-    def _is_mock_id(asset_id: str | None) -> bool:
-        """Return True if the ID is a placeholder or text description, not a real HeyGen asset ID.
-
-        Real HeyGen IDs look like: Aditya_public_4, Abigail_expressive_2024112501,
-        or a UUID hex: aa28b796ef284c5a80497034afe9d93e.
-        Text descriptions like "fun", "дружелюбный", "friendly" must be rejected.
-        """
-        import re  # noqa: PLC0415
-        if not asset_id:
-            return True
-        # Known legacy mock prefixes.
-        if any(asset_id.startswith(p) for p in ("demo_", "avatar_", "voice_ru_")):
-            return True
-        # Contains Cyrillic characters or spaces → definitely a text description.
-        if re.search(r"[а-яёА-ЯЁ\s]", asset_id):
-            return True
-        # Pure alphabetic lowercase word without underscores or digits → text label (fun, friendly…).
-        if re.match(r"^[a-z]{2,30}$", asset_id):
-            return True
-        return False
-
-    def _render_with_heygen(self, kind: str, text: str, avatar_id: str | None, voice_id: str | None) -> str:
-        from app.services.demo_catalog import DEMO_AVATARS, DEMO_VOICES  # noqa: PLC0415
-
-        # If the stored IDs are mock placeholders, swap in the first real curated IDs.
-        selected_avatar_id = avatar_id if not self._is_mock_id(avatar_id) else DEMO_AVATARS[0].id
-        selected_voice_id = voice_id if not self._is_mock_id(voice_id) else DEMO_AVATARS[0].default_voice_id
-        # Allow .env overrides to take precedence.
-        selected_avatar_id = selected_avatar_id or settings.video_avatar_id
-        selected_voice_id = selected_voice_id or settings.video_voice_id
-        if not selected_avatar_id or not selected_voice_id:
-            raise RuntimeError("VIDEO_AVATAR_ID and VIDEO_VOICE_ID are required for heygen provider")
-        payload = {
-            "video_inputs": [
-                {
-                    "character": {"type": "avatar", "avatar_id": selected_avatar_id},
-                    "voice": {"type": "text", "voice_id": selected_voice_id, "input_text": text},
-                    "background": {"type": "color", "value": "#F4F7FA"},
-                }
-            ],
-            "dimension": {"width": 1280, "height": 720},
-            "caption": False,
-            "test": kind == "preview",
-            "callback_id": f"privet-avatar-{kind}-{int(time.time())}",
-        }
-        headers = {
-            "x-api-key": settings.video_api_key,
-            "Content-Type": "application/json",
-        }
-
-        create_url = f"{settings.video_api_base.rstrip('/')}{settings.video_create_path}"
-        with httpx.Client(timeout=45.0) as client:
-            create_resp = client.post(create_url, json=payload, headers=headers)
-            create_resp.raise_for_status()
-            create_data = create_resp.json()
-
-            video_id = self._extract_video_id(create_data)
-            ready_url = self._extract_video_url(create_data)
-            if ready_url:
-                return ready_url
-            if not video_id:
-                raise RuntimeError(f"video_id not found in provider response: {create_data}")
-
-            poll_start = time.time()
-            while time.time() - poll_start < settings.video_poll_timeout_seconds:
-                status_url = self._build_status_url(video_id)
-                status_resp = client.get(status_url, headers={"x-api-key": settings.video_api_key})
-                status_resp.raise_for_status()
-                status_data = status_resp.json()
-
-                status = str(self._extract_status(status_data)).lower()
-                ready_url = self._extract_video_url(status_data)
-                if status in {"completed", "done", "success"} and ready_url:
-                    return ready_url
-                if status in {"failed", "error"}:
-                    raise RuntimeError(f"provider failed: {status_data}")
-
-                time.sleep(settings.video_poll_interval_seconds)
-
+    def _poll_until_done(self, provider: VideoProvider, handle: VideoHandle) -> VideoHandle:
+        poll_start = time.time()
+        current = handle
+        while time.time() - poll_start < settings.video_poll_timeout_seconds:
+            if current.status == "done":
+                return current
+            if current.status == "failed":
+                raise RuntimeError(current.error or "provider failed")
+            time.sleep(settings.video_poll_interval_seconds)
+            current = provider.get_status(current.provider_job_id)
         raise TimeoutError("video provider polling timeout")
 
-    def _build_status_url(self, video_id: str) -> str:
-        path = settings.video_status_path.format(video_id=video_id)
-        return f"{settings.video_api_base.rstrip('/')}{path}"
+    def _persist_if_needed(
+        self, job_id: str, provider: VideoProvider, handle: VideoHandle
+    ) -> tuple[str, str | None]:
+        if not provider.persist_output:
+            if not handle.result_url:
+                raise RuntimeError("provider finished without a video url")
+            return handle.result_url, None
 
-    @staticmethod
-    def _extract_video_id(data: dict) -> str | None:
-        for key in ("video_id", "id"):
-            if isinstance(data.get(key), str):
-                return data[key]
-        if isinstance(data.get("data"), dict):
-            inner = data["data"]
-            for key in ("video_id", "id"):
-                if isinstance(inner.get(key), str):
-                    return inner[key]
-        return None
-
-    @staticmethod
-    def _extract_video_url(data: dict) -> str | None:
-        for key in ("video_url", "url"):
-            if isinstance(data.get(key), str):
-                return data[key]
-        if isinstance(data.get("data"), dict):
-            inner = data["data"]
-            for key in ("video_url", "url"):
-                if isinstance(inner.get(key), str):
-                    return inner[key]
-        return None
-
-    @staticmethod
-    def _extract_status(data: dict) -> str:
-        if isinstance(data.get("status"), str):
-            return data["status"]
-        if isinstance(data.get("data"), dict) and isinstance(data["data"].get("status"), str):
-            return data["data"]["status"]
-        return "processing"
+        data = provider.download(handle)
+        if not data:
+            raise RuntimeError("provider returned empty video")
+        path = save_video_bytes(job_id, data)
+        return public_video_url(job_id), str(path)
 
 
-generation_service = InMemoryGenerationService()
+generation_service = GenerationService()

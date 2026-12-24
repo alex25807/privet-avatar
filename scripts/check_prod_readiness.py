@@ -86,6 +86,16 @@ def check() -> Tuple[list[str], list[str], list[str]]:
         else:
             ok.append("VIDEO_AVATAR_ID: set for heygen")
             ok.append("VIDEO_VOICE_ID: set for heygen")
+    elif video_provider == "proxyapi":
+        proxy_key = get_env("PROXYAPI_API_KEY", env_file) or get_env("VIDEO_API_KEY", env_file)
+        if looks_placeholder(proxy_key):
+            errors.append("PROXYAPI_API_KEY or VIDEO_API_KEY: required when VIDEO_PROVIDER=proxyapi")
+        else:
+            ok.append("PROXYAPI_API_KEY: set for proxyapi")
+        model = get_env("VIDEO_MODEL", env_file) or "google/veo-3.1-lite"
+        ok.append(f"VIDEO_MODEL: {model}")
+    elif video_provider == "demo":
+        warnings.append("VIDEO_PROVIDER=demo, rendering uses the explicit demo catalog")
     else:
         warnings.append("VIDEO_PROVIDER=mock, video rendering is mock")
 

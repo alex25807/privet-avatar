@@ -20,8 +20,12 @@ class Settings(BaseSettings):
     preview_duration_seconds: int = 7
     full_duration_seconds: int = 35
 
+    # Unified order price in kopecks (490 RUB).
+    order_price_minor_units: int = 49000
+
     generation_retry_attempts: int = 2
     generation_retry_delay_seconds: float = 0.1
+    generation_rate_limit_retry_seconds: float = 15.0
     generation_fail_keyword: str = "__fail__"
     web_payment_auto_confirm: bool = True
 
@@ -30,7 +34,13 @@ class Settings(BaseSettings):
     ai_model: str = "gpt-4o"  # gpt-4o for production quality; gpt-4o-mini for budget
     ai_api_base: str = "https://api.openai.com/v1"
 
-    video_provider: str = "mock"  # mock | heygen
+    # OpenAI-compatible TTS (ProxyAPI /v1/audio/speech, OpenAI, ElevenLabs-compatible).
+    tts_api_base: str = ""
+    tts_api_key: str = ""
+    tts_model: str = "tts-1"
+    tts_voice: str = ""
+
+    video_provider: str = "mock"  # mock | demo | heygen | proxyapi
     video_api_key: str = ""
     video_api_base: str = "https://api.heygen.com"
     video_avatar_id: str = ""
@@ -40,6 +50,17 @@ class Settings(BaseSettings):
     video_poll_interval_seconds: float = 2.0
     video_poll_timeout_seconds: int = 120
 
+    # Shared output settings for text-to-video providers (ProxyAPI / Veo / Omni).
+    video_model: str = "google/veo-3.1-lite"
+    video_output_duration_seconds: int = 8
+    video_output_resolution: str = "720p"
+    video_generate_audio: bool = True
+
+    proxyapi_api_base: str = "https://api.proxyapi.ru"
+    proxyapi_api_key: str = ""
+
+    video_storage_dir: str = "data/videos"
+
     heygen_free_tier_mode: bool = True
     preview_video_enabled: bool = True
     max_preview_renders_per_order: int = 1
@@ -47,6 +68,18 @@ class Settings(BaseSettings):
     free_tier_voice_limit: int = 3
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    def resolved_tts_api_base(self) -> str:
+        return (self.tts_api_base or self.ai_api_base).rstrip("/")
+
+    def resolved_tts_api_key(self) -> str:
+        return self.tts_api_key or self.ai_api_key
+
+    def resolved_proxyapi_api_base(self) -> str:
+        return (self.proxyapi_api_base or "https://api.proxyapi.ru").rstrip("/")
+
+    def resolved_proxyapi_api_key(self) -> str:
+        return self.proxyapi_api_key or self.video_api_key or self.ai_api_key
 
 
 settings = Settings()

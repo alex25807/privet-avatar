@@ -2,6 +2,7 @@ from sqlalchemy import select
 
 from app.api.telegram import _transition_text_input
 from app.models import User, UserStateModel, VideoOrder
+from app.services.demo_catalog import DEMO_AVATARS
 from app.state_machine import UserState
 
 
@@ -48,12 +49,19 @@ def test_transition_style_to_avatar(db_session):
     assert order.style == "Юмор"
 
 
-def test_transition_avatar_to_description(db_session):
+def test_transition_avatar_to_voice(db_session):
     _, order, state = _seed(db_session)
     state.state = UserState.AVATAR.value
-    next_state, _ = _transition_text_input(order, state, "friendly")
+    next_state, _ = _transition_text_input(order, state, "1")
+    assert next_state == UserState.VOICE
+    assert order.avatar == DEMO_AVATARS[0].id
+
+
+def test_transition_voice_skip_to_description(db_session):
+    _, order, state = _seed(db_session)
+    state.state = UserState.VOICE.value
+    next_state, _ = _transition_text_input(order, state, "дальше")
     assert next_state == UserState.DESCRIPTION
-    assert order.avatar == "friendly"
 
 
 def test_transition_description_to_preview_wait_with_safety(db_session):

@@ -3,6 +3,10 @@
 .env.*
 !.env.example
 
+# Generated videos (local / volume)
+data/
+data/videos/
+
 # Logs & local databases
 *.log
 *.err

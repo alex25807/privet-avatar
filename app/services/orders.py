@@ -3,6 +3,7 @@ from uuid import uuid4
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.models import User, UserStateModel, VideoOrder
 from app.state_machine import OrderStatus, UserState
 
@@ -44,6 +45,7 @@ def create_order(db: Session, user_id: int, telegram_chat_id: int) -> VideoOrder
         telegram_chat_id=telegram_chat_id,
         correlation_id=str(uuid4()),
         status=OrderStatus.DRAFT.value,
+        price_minor_units=settings.order_price_minor_units,
     )
     db.add(order)
     db.commit()

@@ -28,6 +28,14 @@ frontend/node_modules/
 node_modules/
 frontend/dist/
 frontend/.vite/
+frontend/*.tsbuildinfo
+frontend/src/**/*.js
+frontend/vite.config.js
+frontend/vite.config.d.ts
+frontend/vitest.config.js
+frontend/vitest.config.d.ts
+frontend/playwright.config.js
+frontend/playwright.config.d.ts
 playwright-report/
 test-results/
 

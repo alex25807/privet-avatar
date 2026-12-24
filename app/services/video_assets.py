@@ -67,6 +67,9 @@ class VideoAssetsService:
         if settings.video_provider == "demo":
             avatars, voices = self._demo_assets()
             return self._apply_free_tier_limits(avatars, voices)
+        if settings.video_provider == "proxyapi":
+            # Full catalog so Veo visual mapping stays consistent with the wizard.
+            return self._demo_assets()
         if settings.video_provider == "heygen" and settings.video_api_key:
             with self._lock:
                 if self._cache and (time.time() - self._cache_ts) < _CACHE_TTL_SECONDS:

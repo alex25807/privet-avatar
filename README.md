@@ -3,7 +3,7 @@
 Платформа для персональных AI-видеопоздравлений:
 - Telegram webhook-бот;
 - веб-воронка (лендинг + wizard);
-- генерация текста (LLM) + генерация видео через HeyGen;
+- генерация текста (LLM) + видео через ProxyAPI (`google/veo-3.1-lite`) или HeyGen;
 - оплата через Telegram Payments.
 
 ## Текущий функционал
@@ -25,8 +25,9 @@
 - **Метрики**: `/metrics`.
 - **Логи**: JSON + `correlation_id`.
 - **VideoProvider**: `mock` / `demo` / `heygen` / `proxyapi` переключаются через `VIDEO_PROVIDER` без правок бота, wizard и платежей.
-- **Generation jobs** хранятся в PostgreSQL/SQLite; скачанные ролики — в `VIDEO_STORAGE_DIR` (локально `data/videos`, на Railway `/data/videos`).
+- **Generation jobs** хранятся в PostgreSQL/SQLite; скачанные ролики — в `VIDEO_STORAGE_DIR` (локально `data/videos`, в Docker/VDSina `/data/videos`).
 - **Честный fail**: при ошибке превью/полного рендера заказ не помечается выполненным и не подменяется демо-роликом или превью.
+- **Veo / ProxyAPI**: 4-секундное превью и полное видео 16 с (два клипа по 8 с, склейка `ffmpeg`). Длительность клипа только `4`, `6` или `8`.
 
 ## Видео-провайдеры
 
@@ -35,7 +36,7 @@
 | `mock` | Локальная/тестовая заглушка (sample clips). |
 | `demo` | Явный демо-каталог (local/static или proxy). |
 | `heygen` | Текущий talking-avatar flow HeyGen. |
-| `proxyapi` | `POST /v1/videos`, poll `GET /v1/videos/{id}`, download `GET /v1/videos/{id}/content`. Модели: `google/veo-3.1-lite`, `google/veo-3.1-fast`, `google/gemini-omni-1.2-flash` и др. через `VIDEO_MODEL`. |
+| `proxyapi` | `POST /v1/videos`, poll `GET /v1/videos/{id}`, download `unsigned_urls[0]` (Bearer). Прод-модель: `google/veo-3.1-lite`. Превью 4 с, полное видео 2×8 с. |
 
 Превью TTS: `TTS_API_BASE` / `TTS_API_KEY` / `TTS_MODEL` / `TTS_VOICE` (пустое значение наследует `AI_*`). Цена заказа: `ORDER_PRICE_MINOR_UNITS` (по умолчанию 49000 копеек).
 
@@ -75,10 +76,13 @@ cp .env.example .env
 - `AI_PROVIDER=openai`
 - `AI_API_KEY=...`
 
-4. Для реального видео:
-- `VIDEO_PROVIDER=heygen`
-- `VIDEO_API_KEY=...`
-- `VIDEO_AVATAR_ID` и `VIDEO_VOICE_ID` можно оставить пустыми, если пользователь всегда выбирает их в UI.
+4. Для реального видео (production):
+- `VIDEO_PROVIDER=proxyapi`
+- `PROXYAPI_API_KEY=...`
+- `VIDEO_MODEL=google/veo-3.1-lite`
+- `VIDEO_PREVIEW_DURATION_SECONDS=4`
+- `VIDEO_FULL_CLIP_DURATION_SECONDS=8`
+- `VIDEO_FULL_CLIP_COUNT=2`
 
 5. Проверка `.env`:
 
@@ -100,7 +104,49 @@ docker compose up --build
 
 После старта:
 - backend: `http://localhost:8000/health`
-- frontend: `http://localhost:5173`
+- frontend (nginx, production build): `http://localhost/`
+- API через nginx: `http://localhost/api/...`
+
+## Деплой на VDSina (Ubuntu VPS, Docker Compose)
+
+1. На сервере: Ubuntu, открыты порты `80` и `8000` (или свой reverse-proxy с TLS на `80/443`).
+2. Установи Docker Engine и Docker Compose plugin.
+3. Склонируй репозиторий и создай `.env`:
+
+```bash
+git clone <repo> privet-avatar && cd privet-avatar
+cp .env.example .env
+```
+
+4. Заполни секреты (файл `.env` не коммитить):
+- `APP_BASE_URL` — публичный `https://...` (домен на этот VPS);
+- `TELEGRAM_BOT_TOKEN`, `TELEGRAM_PROVIDER_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`;
+- `AI_API_KEY` и `AI_API_BASE=https://api.proxyapi.ru/openai/v1`;
+- `PROXYAPI_API_KEY`;
+- `VIDEO_PROVIDER=proxyapi`, `VIDEO_MODEL=google/veo-3.1-lite`;
+- `VIDEO_PREVIEW_DURATION_SECONDS=4`, `VIDEO_FULL_CLIP_DURATION_SECONDS=8`, `VIDEO_FULL_CLIP_COUNT=2`;
+- `VIDEO_POLL_TIMEOUT_SECONDS=300`;
+- `VIDEO_STORAGE_DIR=/data/videos` (compose монтирует named volume).
+
+5. Сборка и запуск:
+
+```bash
+docker compose up --build -d
+docker compose ps
+curl -fsS http://127.0.0.1:8000/health
+```
+
+Compose сам делает `alembic upgrade head` при старте backend, кладёт PostgreSQL в volume `postgres_data`, ролики — в `generated_videos` → `/data/videos`, фронт отдаёт production-сборку через nginx (не `vite dev`).
+
+6. Webhook Telegram:
+
+```bash
+curl -X POST "https://api.telegram.org/bot<TOKEN>/setWebhook" \
+  -H "Content-Type: application/json" \
+  -d '{"url":"https://<DOMAIN>/telegram/webhook","secret_token":"<TELEGRAM_WEBHOOK_SECRET>"}'
+```
+
+7. Проверка: `GET /health`, лендинг на `http://<IP>/`, один тестовый заказ (превью 4 с, после оплаты полное видео 16 с). При сбое полного рендера заказ остаётся `full_failed` и его можно повторить без повторной оплаты.
 
 ## Railway deployment (проверенный путь)
 

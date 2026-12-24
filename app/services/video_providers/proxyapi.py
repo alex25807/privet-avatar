@@ -3,6 +3,7 @@ import logging
 import httpx
 
 from app.config import settings
+from app.services.veo_prompt import clip_duration_for_kind, validate_veo_clip_duration
 from app.services.video_providers.base import VideoHandle, VideoProvider, VideoRequest
 
 logger = logging.getLogger(__name__)
@@ -26,20 +27,16 @@ class ProxyApiVideoProvider(VideoProvider):
         if not api_key:
             raise RuntimeError("PROXYAPI_API_KEY or VIDEO_API_KEY is required for proxyapi provider")
 
-        duration = request.duration_seconds
-        if duration is None:
-            duration = (
-                settings.preview_duration_seconds
-                if request.kind == "preview"
-                else settings.full_duration_seconds
-            )
-        duration = settings.video_output_duration_seconds or duration
+        if request.duration_seconds is not None:
+            duration = validate_veo_clip_duration(request.duration_seconds)
+        else:
+            duration = clip_duration_for_kind(request.kind)
 
         payload = {
             "model": settings.video_model,
             "prompt": request.text,
             "resolution": settings.video_output_resolution,
-            "duration": int(duration),
+            "duration": duration,
             "generate_audio": settings.video_generate_audio,
         }
         with self._http_client() as client:

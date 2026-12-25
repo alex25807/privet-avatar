@@ -9,7 +9,14 @@ import pytest
 from app.config import settings
 from app.models import VideoOrder
 from app.services.ai import AiService, _quality_issues, _word_count
-from app.services.demo_catalog import DEMO_AVATARS
+from app.services.demo_catalog import (
+    ALINA_AVATAR_ID,
+    CUSTOM_PHOTO_AVATAR_ID,
+    DED_MOROZ_AVATAR_ID,
+    DEMO_AVATARS,
+    IGOR_AVATAR_ID,
+    character_avatars,
+)
 from app.services.generation import GenerationService
 from app.services.speech_split import split_spoken_segments
 from app.services.veo_prompt import (
@@ -125,30 +132,41 @@ def test_proxyapi_never_sends_invalid_duration():
 def test_avatar_prompt_builder_is_consistent_across_catalog_and_default():
     speech = "Привет, Анна! Поздравляю тебя с праздником!"
     seen_visuals: set[str] = set()
-    for avatar in DEMO_AVATARS:
+    for avatar in character_avatars():
         look = resolve_avatar_look(avatar.id)
         prompt = build_veo_speech_prompt(speech, avatar.id)
         assert look.visual in prompt
+        assert look.setting in prompt
         assert "medium close-up" in prompt
         assert "looking directly at the camera" in prompt
         assert "speaking clearly in Russian" in prompt
         assert speech in prompt
-        assert "cozy festive living room" in prompt
-        assert "Christmas tree" in prompt
         seen_visuals.add(look.visual)
         clip0 = build_veo_speech_prompt(speech, avatar.id, clip_index=0, clip_count=2)
         clip1 = build_veo_speech_prompt("Вторая фраза поздравления.", avatar.id, clip_index=1, clip_count=2)
         assert look.visual in clip0 and look.visual in clip1
         assert "Same person" in clip0 and "Same person" in clip1
         assert "Вторая фраза поздравления." in clip1
-    assert len(seen_visuals) == len(DEMO_AVATARS)
+    assert len(seen_visuals) == len(character_avatars())
+
+    alina = resolve_avatar_look(ALINA_AVATAR_ID)
+    alina_prompt = build_veo_speech_prompt(speech, ALINA_AVATAR_ID)
+    assert "cozy festive living room" in alina_prompt
+    assert "Christmas tree" in alina_prompt
+    assert alina.setting in alina_prompt
 
     default_prompt = build_veo_speech_prompt(speech, "unknown-avatar-xyz")
     assert DEFAULT_AVATAR_LOOK.visual in default_prompt
     assert speech in default_prompt
 
-    assert resolve_avatar_look("avatar_casual_host").id == "Aditya_public_4"
+    assert resolve_avatar_look("avatar_casual_host").id == IGOR_AVATAR_ID
     assert resolve_avatar_look("Алина, ведущая").name == "Алина"
+    assert resolve_avatar_look(DED_MOROZ_AVATAR_ID).name == "Дед Мороз"
+
+    photo_prompt = build_veo_speech_prompt(speech, CUSTOM_PHOTO_AVATAR_ID)
+    assert "image-to-video" in photo_prompt
+    assert speech in photo_prompt
+    assert "conversational Russian" in photo_prompt
 
 
 def test_split_russian_greeting_into_two_balanced_segments():
@@ -205,7 +223,7 @@ def test_4s_preview_and_stitched_2x8s_full_with_mocked_proxyapi(db_session, tmp_
     settings.generation_retry_attempts = 0
     service = GenerationService(session_factory=TestingSessionLocal, provider=provider)
     _, order = _seed_order(db_session, telegram_user_id=920)
-    avatar_id = DEMO_AVATARS[0].id
+    avatar_id = ALINA_AVATAR_ID
 
     preview = service.start_job(order.id, "Привет, Анна! Поздравляю тебя!", kind="preview", avatar_id=avatar_id)
     preview_result = _wait_job(service, preview.job_id, timeout=8.0)
@@ -228,15 +246,19 @@ def test_4s_preview_and_stitched_2x8s_full_with_mocked_proxyapi(db_session, tmp_
     clip_reqs = provider.requests[1:]
     assert [req.duration_seconds for req in clip_reqs] == [8, 8]
     assert clip_reqs[0].text != clip_reqs[1].text
+    look = resolve_avatar_look(avatar_id)
     for req in clip_reqs:
-        assert resolve_avatar_look(avatar_id).visual in req.text
+        assert look.visual in req.text
+        assert look.setting in req.text
         assert "speaking clearly in Russian" in req.text
-        assert "cozy festive living room" in req.text
     assert "Привет, Анна" in clip_reqs[0].text
     stitched = Path(settings.video_storage_dir) / f"{full.job_id}.mp4"
     assert stitched.exists() and stitched.stat().st_size > 0
     leftover = list(Path(settings.video_storage_dir).glob(f"{full.job_id}.clip*.mp4"))
     assert leftover == []
+    if clip_reqs[1].first_frame_jpeg:
+        assert clip_reqs[1].first_frame_jpeg[:3] == b"\xff\xd8\xff"
+        assert clip_reqs[0].first_frame_jpeg is None
 
 
 def test_stitched_full_fails_honestly_if_second_clip_fails(db_session, tmp_path):
@@ -246,7 +268,7 @@ def test_stitched_full_fails_honestly_if_second_clip_fails(db_session, tmp_path)
     settings.generation_retry_attempts = 0
     service = GenerationService(session_factory=TestingSessionLocal, provider=provider)
     _, order = _seed_order(db_session, telegram_user_id=921)
-    job = service.start_job(order.id, _greeting_full(), kind="full", avatar_id=DEMO_AVATARS[1].id)
+    job = service.start_job(order.id, _greeting_full(), kind="full", avatar_id=IGOR_AVATAR_ID)
     result = _wait_job(service, job.job_id, timeout=8.0)
     assert result is not None
     assert result.status == "failed"

@@ -2,6 +2,7 @@
 set -eu
 
 PORT="${PORT:-8000}"
+export PYTHONPATH="${PYTHONPATH:-/app}"
 
 echo "Running database migrations..."
 alembic upgrade head

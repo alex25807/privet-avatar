@@ -38,6 +38,7 @@ class VideoOrder(Base):
     style: Mapped[str | None] = mapped_column(String(128), nullable=True)
     avatar: Mapped[str | None] = mapped_column(String(128), nullable=True)
     voice: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    photo_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
     description_raw: Mapped[str | None] = mapped_column(Text, nullable=True)
     description_final: Mapped[str | None] = mapped_column(Text, nullable=True)
     preview_job_id: Mapped[str | None] = mapped_column(String(64), nullable=True)

@@ -13,6 +13,8 @@
   - `GET /api/video-assets`
   - `POST /api/orders`
   - `PATCH /api/orders/{order_id}`
+  - `POST /api/orders/{order_id}/photo` (JPEG/PNG/WebP → нормализованный JPEG)
+  - `GET /api/orders/{order_id}/photo`
   - `POST /api/orders/{order_id}/preview`
   - `GET /api/orders/{order_id}/status`
   - `POST /api/orders/{order_id}/payment`
@@ -27,7 +29,8 @@
 - **VideoProvider**: `mock` / `demo` / `heygen` / `proxyapi` переключаются через `VIDEO_PROVIDER` без правок бота, wizard и платежей.
 - **Generation jobs** хранятся в PostgreSQL/SQLite; скачанные ролики — в `VIDEO_STORAGE_DIR` (локально `data/videos`, в Docker/VDSina `/data/videos`).
 - **Честный fail**: при ошибке превью/полного рендера заказ не помечается выполненным и не подменяется демо-роликом или превью.
-- **Veo / ProxyAPI**: 4-секундное превью и полное видео 16 с (два клипа по 8 с, склейка `ffmpeg`). Длительность клипа только `4`, `6` или `8`.
+- **Veo / ProxyAPI**: 4-секундное превью и полное видео 16 с (два клипа по 8 с, склейка `ffmpeg`). Длительность клипа только `4`, `6` или `8`. Клип 2 получает последний кадр клипа 1 через `frame_images`.
+- **Сезонный каталог**: Дед Мороз, Снегурочка, праздничный кот, торжественный ведущий, весенняя муза + классика Алина/Игорь/Мила (старые ID сохранены) + «Своё фото».
 
 ## Видео-провайдеры
 

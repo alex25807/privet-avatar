@@ -45,6 +45,13 @@ export type AvatarOption = {
   id: string;
   name: string;
   default_voice_id?: string | null;
+  description?: string | null;
+  tags?: string[] | null;
+  category?: string | null;
+  emoji?: string | null;
+  gradient?: string | null;
+  featured?: boolean;
+  is_custom_photo?: boolean;
 };
 
 export type VoiceOption = {

@@ -10,14 +10,17 @@ from app.config import settings
 from app.db import SessionLocal, get_db
 from app.models import UserStateModel, VideoOrder
 from app.services.ai import ai_service
-from app.services.demo_catalog import DEMO_AVATARS, DEMO_VOICES
+from app.services.demo_catalog import DEMO_AVATARS, DEMO_VOICES, is_custom_photo_avatar
 from app.services.generation import generation_service
 from app.services.messages import FULL_FAILED_USER_MESSAGE, PREVIEW_FAILED_USER_MESSAGE
 from app.services.moderation import apply_safe_constraints, has_forbidden_content
 from app.services.orders import ensure_user_state, get_active_or_create_order, get_or_create_user, set_user_state
+from app.services.photo_upload import PhotoUploadError, save_order_photo
 from app.services.telegram import (
     answer_callback_query,
     answer_pre_checkout_query,
+    download_telegram_file,
+    extract_photo_file_id,
     send_invoice,
     send_message,
 )
@@ -66,10 +69,9 @@ def _kb_style() -> dict:
 
 
 def _kb_avatar() -> dict:
-    _icons = ["🎤", "💼", "✨"]
     rows = []
     for i, av in enumerate(DEMO_AVATARS):
-        icon = _icons[i] if i < len(_icons) else "🎬"
+        icon = av.emoji or "🎬"
         rows.append([(f"{icon} {av.name}", f"av:{i}")])
     return _kb(rows)
 
@@ -100,6 +102,7 @@ def _kb_for_state(state: str) -> dict | None:
         UserState.OCCASION.value:  _kb_occasion(),
         UserState.STYLE.value:     _kb_style(),
         UserState.AVATAR.value:    _kb_avatar(),
+        UserState.PHOTO_WAIT.value: None,
         UserState.VOICE.value:     _kb_voice(),
         UserState.ADJUST_TEXT.value: _kb_after_preview(),
     }.get(state)
@@ -144,10 +147,25 @@ _STYLE_SAFEGUARD = (
 
 
 def _avatar_menu() -> str:
-    lines = ["Выберите аватар — нажмите кнопку или напишите номер:"]
+    lines = [
+        "Выберите персонажа — нажмите кнопку или напишите номер.",
+        "Новогодние хиты сверху, внизу можно оживить своё фото:",
+        "",
+    ]
     for i, av in enumerate(DEMO_AVATARS, 1):
-        lines.append(f"{i}. {av.name}")
+        tags = f" — {', '.join(av.tags)}" if av.tags else ""
+        lines.append(f"{i}. {av.emoji} {av.name}{tags}")
+        if av.description:
+            lines.append(f"    {av.description}")
     return "\n".join(lines)
+
+
+def _photo_prompt() -> str:
+    return (
+        "Отлично! Пришлите фото, которое нужно оживить 📷\n\n"
+        "Лучше портрет крупным планом, JPEG / PNG / WebP, до 8 МБ.\n"
+        "Отправьте снимок как фото в чат."
+    )
 
 
 def _voice_menu() -> str:
@@ -198,6 +216,7 @@ def _q(state: str) -> str:
         UserState.OCCASION.value:    "По какому поводу поздравляем?",
         UserState.STYLE.value:       "Какой стиль поздравления выбираем?",
         UserState.AVATAR.value:      _avatar_menu(),
+        UserState.PHOTO_WAIT.value:  _photo_prompt(),
         UserState.VOICE.value:       _voice_menu(),
         UserState.DESCRIPTION.value: (
             "Отлично! Теперь опишите получателя 🖊\n\n"
@@ -369,7 +388,11 @@ def _transition_text_input(order: VideoOrder, state_model: UserStateModel, text:
             if av.id == avatar_id:
                 order.voice = av.default_voice_id
                 break
+        if is_custom_photo_avatar(avatar_id):
+            return UserState.PHOTO_WAIT, _photo_prompt()
         return UserState.VOICE, _q(UserState.VOICE.value)
+    if current == UserState.PHOTO_WAIT:
+        return current, _photo_prompt()
     if current == UserState.VOICE:
         skip_words = {"дальше", "пропустить", "ok", "ок", "далее", "продолжить", "любой"}
         if text.strip().lower() in skip_words:
@@ -449,13 +472,18 @@ async def _handle_callback(
             order.avatar = av.id
             order.voice = av.default_voice_id
             db.commit()
-            set_user_state(db, user.id, UserState.VOICE, order.id)
-            db.commit()
-            await send_message(
-                chat_id,
-                f"Аватар выбран: {av.name}\n\n" + _q(UserState.VOICE.value),
-                reply_markup=_kb_voice(),
-            )
+            if av.is_custom_photo:
+                set_user_state(db, user.id, UserState.PHOTO_WAIT, order.id)
+                db.commit()
+                await send_message(chat_id, f"Выбрано: {av.name}\n\n" + _photo_prompt())
+            else:
+                set_user_state(db, user.id, UserState.VOICE, order.id)
+                db.commit()
+                await send_message(
+                    chat_id,
+                    f"Аватар выбран: {av.name}\n\n" + _q(UserState.VOICE.value),
+                    reply_markup=_kb_voice(),
+                )
         return
 
     # Voice selection by index or skip
@@ -556,6 +584,7 @@ async def telegram_webhook(
     chat_id: int = message["chat"]["id"]
     tg_user: dict = message["from"]
     text: str = (message.get("text") or "").strip()
+    photo_file_id = extract_photo_file_id(message)
 
     user = get_or_create_user(
         db,
@@ -599,6 +628,35 @@ async def telegram_webhook(
 
     low = text.lower()
     current_state = UserState(state_model.state)
+
+    if current_state == UserState.PHOTO_WAIT and not message.get("successful_payment"):
+        if photo_file_id:
+            try:
+                raw, mime = await download_telegram_file(photo_file_id)
+                dest = save_order_photo(order.id, raw, mime)
+            except PhotoUploadError as exc:
+                await send_message(chat_id, f"{exc}\n\n" + _photo_prompt())
+                return {"ok": True}
+            except Exception:
+                logger.exception("telegram_photo_download_failed", extra={"order_id": order.id})
+                await send_message(
+                    chat_id,
+                    "Не удалось скачать фото. Пришлите снимок ещё раз как фото в чат.",
+                )
+                return {"ok": True}
+            order.photo_path = str(dest)
+            db.commit()
+            set_user_state(db, user.id, UserState.VOICE, order.id)
+            db.commit()
+            await send_message(
+                chat_id,
+                "Фото получено! Теперь выберите голос.\n\n" + _q(UserState.VOICE.value),
+                reply_markup=_kb_voice(),
+            )
+            return {"ok": True}
+        if not text:
+            await send_message(chat_id, _photo_prompt())
+            return {"ok": True}
 
     if low in {"повторить", "retry", "ещё раз", "еще раз"}:
         if order.status == OrderStatus.FULL_FAILED.value or order.full_status == "failed":

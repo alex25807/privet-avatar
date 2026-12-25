@@ -3,7 +3,11 @@ import logging
 import httpx
 
 from app.config import settings
-from app.services.veo_prompt import clip_duration_for_kind, validate_veo_clip_duration
+from app.services.veo_prompt import (
+    clip_duration_for_kind,
+    first_frame_images_payload,
+    validate_veo_clip_duration,
+)
 from app.services.video_providers.base import VideoHandle, VideoProvider, VideoRequest
 
 logger = logging.getLogger(__name__)
@@ -39,6 +43,8 @@ class ProxyApiVideoProvider(VideoProvider):
             "duration": duration,
             "generate_audio": settings.video_generate_audio,
         }
+        if request.first_frame_jpeg:
+            payload["frame_images"] = first_frame_images_payload(request.first_frame_jpeg)
         with self._http_client() as client:
             response = client.post(
                 self._url("/v1/videos"),

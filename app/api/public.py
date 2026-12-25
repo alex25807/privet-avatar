@@ -4,7 +4,7 @@ from uuid import uuid4
 
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -13,10 +13,16 @@ import httpx
 from app.config import settings
 from app.db import get_db
 from app.models import GenerationJob, User, VideoOrder
-from app.services.demo_catalog import DEMO_VOICES, demo_source_url
+from app.services.demo_catalog import (
+    CUSTOM_PHOTO_AVATAR_ID,
+    DEMO_VOICES,
+    demo_source_url,
+    is_custom_photo_avatar,
+)
 from app.services.ai import ai_service
 from app.services.generation import generation_service
 from app.services.messages import FULL_FAILED_USER_MESSAGE, PREVIEW_FAILED_USER_MESSAGE
+from app.services.photo_upload import PhotoUploadError, save_order_photo
 from app.services.tts import resolve_tts_config
 from app.services.video_assets import video_assets_service
 from app.services.video_storage import storage_dir
@@ -65,6 +71,12 @@ class OrderStatusResponse(BaseModel):
     full_text: str | None = None       # AI-generated text for the full video
     is_demo_result: bool = False       # True when full_url is a demo/mock catalog clip
     error: str | None = None
+    photo_url: str | None = None
+
+
+class PhotoUploadResponse(BaseModel):
+    ok: bool = True
+    photo_url: str
 
 
 class PaymentStartResponse(BaseModel):
@@ -81,6 +93,13 @@ class AvatarOption(BaseModel):
     id: str
     name: str
     default_voice_id: str | None = None
+    description: str | None = None
+    tags: list[str] | None = None
+    category: str | None = None
+    emoji: str | None = None
+    gradient: str | None = None
+    featured: bool = False
+    is_custom_photo: bool = False
 
 
 class VoiceOption(BaseModel):
@@ -100,6 +119,32 @@ def _get_order_or_404(db: Session, order_id: int) -> VideoOrder:
     if not order:
         raise HTTPException(status_code=404, detail="order not found")
     return order
+
+
+def _photo_public_url(order: VideoOrder) -> str | None:
+    if not order.photo_path:
+        return None
+    return f"{settings.app_base_url.rstrip('/')}/api/orders/{order.id}/photo"
+
+
+def _require_custom_photo(order: VideoOrder) -> None:
+    if is_custom_photo_avatar(order.avatar) and not order.photo_path:
+        raise HTTPException(status_code=400, detail="photo_required")
+
+
+def _avatar_option(item) -> AvatarOption:
+    return AvatarOption(
+        id=item.id,
+        name=item.name,
+        default_voice_id=item.default_voice_id,
+        description=getattr(item, "description", None),
+        tags=getattr(item, "tags", None),
+        category=getattr(item, "category", None),
+        emoji=getattr(item, "emoji", None),
+        gradient=getattr(item, "gradient", None),
+        featured=bool(getattr(item, "featured", False)),
+        is_custom_photo=bool(getattr(item, "is_custom_photo", False)),
+    )
 
 
 def _sync_job_state(order: VideoOrder) -> None:
@@ -169,9 +214,44 @@ def update_order(order_id: int, payload: UpdateOrderRequest, db: Session = Depen
     return {"ok": True}
 
 
+@router.post("/orders/{order_id}/photo", response_model=PhotoUploadResponse)
+async def upload_order_photo(
+    order_id: int,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    order = _get_order_or_404(db, order_id)
+    data = await file.read()
+    try:
+        dest = save_order_photo(order.id, data, file.content_type)
+    except PhotoUploadError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    order.photo_path = str(dest)
+    if not order.avatar:
+        order.avatar = CUSTOM_PHOTO_AVATAR_ID
+    db.commit()
+    return PhotoUploadResponse(ok=True, photo_url=_photo_public_url(order) or "")
+
+
+@router.get("/orders/{order_id}/photo")
+def get_order_photo(order_id: int, db: Session = Depends(get_db)):
+    order = _get_order_or_404(db, order_id)
+    if not order.photo_path:
+        raise HTTPException(status_code=404, detail="photo not found")
+    path = Path(order.photo_path).resolve()
+    try:
+        path.relative_to(storage_dir())
+    except ValueError:
+        raise HTTPException(status_code=404, detail="photo not found") from None
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="photo not found")
+    return FileResponse(path, media_type="image/jpeg", filename=path.name)
+
+
 @router.post("/orders/{order_id}/preview")
 def start_preview(order_id: int, db: Session = Depends(get_db)):
     order = _get_order_or_404(db, order_id)
+    _require_custom_photo(order)
     if order.preview_attempts >= settings.max_preview_renders_per_order:
         raise HTTPException(status_code=409, detail="preview_limit_reached")
 
@@ -214,6 +294,7 @@ def get_order_status(order_id: int, db: Session = Depends(get_db)):
         full_text=order.description_final or order.preview_text,
         is_demo_result=_is_demo_url(order.full_url),
         error=error,
+        photo_url=_photo_public_url(order),
     )
 
 
@@ -237,6 +318,7 @@ def get_payment_status(order_id: int, db: Session = Depends(get_db)):
 @router.post("/orders/{order_id}/full")
 def start_full(order_id: int, db: Session = Depends(get_db)):
     order = _get_order_or_404(db, order_id)
+    _require_custom_photo(order)
     if order.status not in _PAID_FULL_RETRY_STATUSES:
         raise HTTPException(status_code=409, detail="payment required")
     text = ai_service.generate_script(order, is_preview=False)
@@ -253,7 +335,7 @@ def start_full(order_id: int, db: Session = Depends(get_db)):
 def get_video_assets():
     avatars, voices = video_assets_service.list_assets()
     return VideoAssetsResponse(
-        avatars=[AvatarOption(id=item.id, name=item.name, default_voice_id=item.default_voice_id) for item in avatars],
+        avatars=[_avatar_option(item) for item in avatars],
         voices=[
             VoiceOption(id=item.id, name=item.name, language=item.language, gender=item.gender) for item in voices
         ],
@@ -266,7 +348,7 @@ def refresh_video_assets():
     video_assets_service.invalidate_cache()
     avatars, voices = video_assets_service.list_assets()
     return VideoAssetsResponse(
-        avatars=[AvatarOption(id=item.id, name=item.name, default_voice_id=item.default_voice_id) for item in avatars],
+        avatars=[_avatar_option(item) for item in avatars],
         voices=[
             VoiceOption(id=item.id, name=item.name, language=item.language, gender=item.gender) for item in voices
         ],

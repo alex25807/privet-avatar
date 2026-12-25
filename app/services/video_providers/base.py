@@ -9,6 +9,7 @@ class VideoRequest:
     avatar_id: str | None = None
     voice_id: str | None = None
     duration_seconds: int | None = None
+    first_frame_jpeg: bytes | None = None
 
 
 @dataclass

@@ -8,13 +8,14 @@ import { readUtm } from "../lib/utm";
 import { api } from "../api/client";
 import type { AvatarOption } from "../types";
 
-const pickAvatarBackground = (avatarId: string) => {
+const pickAvatarBackground = (avatar: AvatarOption) => {
+  if (avatar.gradient) return avatar.gradient;
   const palettes = [
-    "linear-gradient(135deg, #18335f 0%, #2b89b6 55%, #9aeaff 100%)",
-    "linear-gradient(135deg, #3a245f 0%, #6e3da0 55%, #9a8cff 100%)",
-    "linear-gradient(135deg, #4a2d1c 0%, #8d5230 55%, #f0b87a 100%)"
+    "linear-gradient(135deg, #7a1d1d 0%, #c43c3c 45%, #f4d89a 100%)",
+    "linear-gradient(135deg, #1a3a6b 0%, #4aa3d9 50%, #e8f6ff 100%)",
+    "linear-gradient(135deg, #3a245f 0%, #8d3d2a 50%, #f0b87a 100%)"
   ];
-  const hash = [...avatarId].reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+  const hash = [...avatar.id].reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
   return palettes[hash % palettes.length];
 };
 
@@ -48,7 +49,7 @@ export const LandingPage = () => {
       .getVideoAssets()
       .then((data) => {
         if (!mounted) return;
-        setAvatars((data.avatars ?? []).slice(0, 3));
+        setAvatars((data.avatars ?? []).slice(0, 6));
       })
       .catch(() => {
         // Landing renders fine without avatars.
@@ -105,16 +106,18 @@ export const LandingPage = () => {
 
       {/* ── Avatars showcase ─────────────────────── */}
       <section className="landing-section" id="avatars">
-        <h2 className="section-title">Выберите аватара</h2>
-        <p className="section-sub">Каждый персонаж озвучивает ваш текст своим голосом</p>
+        <h2 className="section-title">Новогодние и праздничные персонажи</h2>
+        <p className="section-sub">Дед Мороз, Снегурочка, кот в колпаке — или оживите своё фото</p>
         <div className="grid3">
           {avatars.length ? (
             avatars.map((avatar) => (
               <article key={avatar.id} className="avatar-showcase-card">
-                <div className="landing-avatar" style={{ background: pickAvatarBackground(avatar.id) }}>
-                  <div className="landing-avatar-badge">{initials(avatar.name)}</div>
+                <div className="landing-avatar" style={{ background: pickAvatarBackground(avatar) }}>
+                  <div className="landing-avatar-badge">{avatar.emoji || initials(avatar.name)}</div>
                   <p className="landing-avatar-title">{avatar.name}</p>
-                  <p className="landing-avatar-meta">Демо-персонаж</p>
+                  <p className="landing-avatar-meta">
+                    {avatar.tags?.slice(0, 2).join(" · ") || avatar.description || "Персонаж"}
+                  </p>
                 </div>
                 <Link className="btn btn-secondary" to="/order">
                   Выбрать в мастере

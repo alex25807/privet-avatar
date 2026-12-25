@@ -19,6 +19,13 @@ class AvatarAsset:
     id: str
     name: str
     default_voice_id: str | None = None
+    description: str | None = None
+    tags: list[str] | None = None
+    category: str | None = None
+    emoji: str | None = None
+    gradient: str | None = None
+    featured: bool = False
+    is_custom_photo: bool = False
 
 
 @dataclass
@@ -93,7 +100,21 @@ class VideoAssetsService:
         return self._apply_free_tier_limits(avatars, voices)
 
     def _demo_assets(self) -> tuple[list[AvatarAsset], list[VoiceAsset]]:
-        avatars = [AvatarAsset(id=item.id, name=item.name, default_voice_id=item.default_voice_id) for item in DEMO_AVATARS]
+        avatars = [
+            AvatarAsset(
+                id=item.id,
+                name=item.name,
+                default_voice_id=item.default_voice_id,
+                description=item.description,
+                tags=list(item.tags),
+                category=item.category,
+                emoji=item.emoji,
+                gradient=item.gradient,
+                featured=item.featured,
+                is_custom_photo=item.is_custom_photo,
+            )
+            for item in DEMO_AVATARS
+        ]
         voices = [VoiceAsset(id=item.id, name=item.name, language=item.language, gender=item.gender) for item in DEMO_VOICES]
         return avatars, voices
 
@@ -213,6 +234,9 @@ class VideoAssetsService:
     def _apply_free_tier_limits(
         self, avatars: list[AvatarAsset], voices: list[VoiceAsset]
     ) -> tuple[list[AvatarAsset], list[VoiceAsset]]:
+        # Curated seasonal catalog is the product; do not hide New Year headliners.
+        if settings.video_provider in {"demo", "proxyapi", "mock"}:
+            return avatars, voices
         if not settings.heygen_free_tier_mode:
             return avatars, voices
         return (

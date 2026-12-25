@@ -260,12 +260,12 @@ select {
 }
 
 .asset-preview {
-  height: 64px;
+  height: 88px;
   border-radius: 10px;
   border: 1px solid rgba(176, 231, 255, 0.45);
   display: grid;
   place-items: center;
-  font-size: 22px;
+  font-size: 36px;
   font-weight: 700;
   letter-spacing: 0.5px;
   color: #f5fcff;
@@ -332,6 +332,67 @@ select {
 .asset-empty {
   margin: 8px 0 0;
   color: #9fbdd8;
+}
+
+.asset-card.featured {
+  border-color: rgba(244, 216, 154, 0.55);
+}
+
+.asset-desc {
+  font-size: 12px;
+  line-height: 1.4;
+  color: #c5d8ea;
+}
+
+.asset-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.asset-tag {
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  border-radius: 999px;
+  padding: 2px 7px;
+  background: rgba(244, 216, 154, 0.12);
+  border: 1px solid rgba(244, 216, 154, 0.35);
+  color: #f4d89a;
+}
+
+.photo-upload {
+  display: grid;
+  gap: 8px;
+  border: 1px dashed rgba(244, 216, 154, 0.45);
+  border-radius: 12px;
+  padding: 12px;
+  background: rgba(28, 24, 18, 0.35);
+}
+
+.photo-upload-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.photo-thumb {
+  width: 72px;
+  height: 72px;
+  object-fit: cover;
+  border-radius: 12px;
+  border: 1px solid rgba(244, 216, 154, 0.5);
+}
+
+.photo-placeholder {
+  width: 72px;
+  height: 72px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  font-size: 28px;
+  background: rgba(16, 26, 44, 0.72);
+  border: 1px solid rgba(110, 187, 255, 0.38);
 }
 
 .filter-row {

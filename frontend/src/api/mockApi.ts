@@ -16,9 +16,74 @@ export const mockApi = {
     await delay(100);
     return {
       avatars: [
-        { id: "avatar_casual_host", name: "Серьезный ведущий", default_voice_id: "voice_ru_m_1" },
-        { id: "avatar_fun_cartoon", name: "Мульт персонаж", default_voice_id: "voice_ru_f_1" },
-        { id: "avatar_soft_friendly", name: "Милый персонаж", default_voice_id: "voice_ru_f_2" }
+        {
+          id: "ded_moroz",
+          name: "Дед Мороз",
+          default_voice_id: "voice_ru_m_1",
+          description: "Главный новогодний персонаж: тёплый, величественный, с искренним поздравлением.",
+          tags: ["Новый год", "зима", "хит сезона"],
+          category: "seasonal",
+          emoji: "🎅",
+          featured: true
+        },
+        {
+          id: "snegurochka",
+          name: "Снегурочка",
+          default_voice_id: "voice_ru_f_2",
+          description: "Нежная внучка Деда Мороза: снежная сказка, свет и душевные слова.",
+          tags: ["Новый год", "зима", "хит сезона"],
+          category: "seasonal",
+          emoji: "❄️",
+          featured: true
+        },
+        {
+          id: "festive_cat",
+          name: "Праздничный кот",
+          default_voice_id: "voice_ru_f_1",
+          description: "Харизматичный кот в новогоднем колпаке — уют, юмор и вау-эффект.",
+          tags: ["Новый год", "кот", "юмор"],
+          category: "seasonal",
+          emoji: "🐱",
+          featured: true
+        },
+        {
+          id: "solemn_host",
+          name: "Торжественный ведущий",
+          default_voice_id: "voice_ru_m_1",
+          description: "Для 23 февраля, юбилеев и корпоративов: уверенно, тепло, по делу.",
+          tags: ["23 февраля", "юбилей", "корпоратив"],
+          category: "holiday",
+          emoji: "🎖️"
+        },
+        {
+          id: "spring_muse",
+          name: "Весенняя муза",
+          default_voice_id: "voice_ru_f_2",
+          description: "Цветочная атмосфера для 8 марта, дней рождения и тёплых признаний.",
+          tags: ["8 марта", "день рождения", "весна"],
+          category: "holiday",
+          emoji: "🌸"
+        },
+        {
+          id: "avatar_soft_friendly",
+          name: "Алина, ведущая",
+          default_voice_id: "voice_ru_f_2",
+          description: "Тёплая ведущая: душевно, искренне, как от близкого человека.",
+          tags: ["классика"],
+          category: "classic",
+          emoji: "🎤"
+        },
+        {
+          id: "custom_photo",
+          name: "Своё фото",
+          default_voice_id: "voice_ru_f_2",
+          description: "Оживим ваше фото: человек на снимке произнесёт поздравление вслух.",
+          tags: ["своё фото", "оживить"],
+          category: "custom",
+          emoji: "📷",
+          featured: true,
+          is_custom_photo: true
+        }
       ],
       voices: [
         { id: "voice_ru_m_1", name: "Илья", language: "ru", gender: "male" },
@@ -91,6 +156,13 @@ export const mockApi = {
     const order = orders.get(orderId);
     if (!order) throw new Error("Order not found");
     return { order_id: orderId, status: order.status.status, paid: order.status.status === "paid" };
+  },
+
+  async uploadOrderPhoto(orderId: number, _file: File): Promise<{ ok: boolean; photo_url: string }> {
+    await delay(80);
+    const order = orders.get(orderId);
+    if (!order) throw new Error("Order not found");
+    return { ok: true, photo_url: `https://example.com/mock-photo/${orderId}.jpg` };
   },
 
   async startFull(orderId: number): Promise<void> {

@@ -15,6 +15,64 @@ def _ffmpeg_bin() -> str:
     return binary
 
 
+def extract_last_frame_jpeg(video_path: Path) -> bytes | None:
+    """Return the last frame of an MP4 as JPEG bytes, or None if extraction fails.
+
+    Used to seed clip 2 of a stitched Veo render so the two shots join seamlessly.
+    Mock/demo modes and missing ffmpeg must not fail the job.
+    """
+    path = Path(video_path)
+    if not path.exists() or path.stat().st_size == 0:
+        return None
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp) / "last.jpg"
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-sseof",
+            "-0.12",
+            "-i",
+            str(path),
+            "-frames:v",
+            "1",
+            "-q:v",
+            "3",
+            str(dest),
+        ]
+        try:
+            completed = subprocess.run(cmd, check=False, capture_output=True, text=True)
+        except OSError:
+            return None
+        if completed.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
+            # Last-frame retry: decode from a slightly longer end-seek.
+            retry = [
+                ffmpeg,
+                "-y",
+                "-sseof",
+                "-0.5",
+                "-i",
+                str(path),
+                "-update",
+                "1",
+                "-q:v",
+                "3",
+                str(dest),
+            ]
+            try:
+                retry_done = subprocess.run(retry, check=False, capture_output=True, text=True)
+            except OSError:
+                return None
+            if retry_done.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
+                return None
+        data = dest.read_bytes()
+        if data[:3] != b"\xff\xd8\xff":
+            return None
+        return data
+
+
 def stitch_mp4_clips(clip_paths: list[Path], output_path: Path) -> Path:
     """Concatenate MP4 clips (video + audio) into one clean file.
 

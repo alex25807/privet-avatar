@@ -12,7 +12,7 @@ describe("LandingPage", () => {
 
     expect(screen.getByRole("heading", { level: 1 })).toBeInTheDocument();
     expect(screen.getByText("Как это работает")).toBeInTheDocument();
-    expect(screen.getByText("FAQ")).toBeInTheDocument();
+    expect(screen.getByText("Частые вопросы")).toBeInTheDocument();
     expect(screen.getByText("490 ₽")).toBeInTheDocument();
   });
 });

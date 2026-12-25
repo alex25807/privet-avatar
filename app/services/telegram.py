@@ -72,6 +72,50 @@ async def send_invoice(chat_id: int, payload: str, title: str, description: str,
             logger.warning("telegram_send_invoice_failed", extra={"status_code": response.status_code})
 
 
+def extract_photo_file_id(message: dict) -> str | None:
+    """Pick the largest Telegram photo (or an image document) from a message."""
+    photos = message.get("photo") or []
+    if isinstance(photos, list) and photos:
+        best = max(photos, key=lambda item: int(item.get("file_size") or item.get("width") or 0))
+        file_id = best.get("file_id")
+        if isinstance(file_id, str) and file_id:
+            return file_id
+    document = message.get("document") or {}
+    mime = str(document.get("mime_type") or "")
+    file_id = document.get("file_id")
+    if mime.startswith("image/") and isinstance(file_id, str) and file_id:
+        return file_id
+    return None
+
+
+async def download_telegram_file(file_id: str) -> tuple[bytes, str | None]:
+    """Download a Telegram file by file_id. Returns (bytes, mime_hint)."""
+    if _telegram_stub_enabled():
+        raise RuntimeError("telegram file download is unavailable in stub mode")
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        meta = await client.get(_api_url("getFile"), params={"file_id": file_id})
+        if meta.status_code >= 400:
+            raise RuntimeError(f"telegram getFile failed: {meta.status_code}")
+        body = meta.json()
+        result = body.get("result") if isinstance(body, dict) else None
+        file_path = result.get("file_path") if isinstance(result, dict) else None
+        if not file_path:
+            raise RuntimeError("telegram getFile returned no file_path")
+        file_url = f"{settings.telegram_api_base}/file/bot{settings.telegram_bot_token}/{file_path}"
+        response = await client.get(file_url)
+        if response.status_code >= 400 or not response.content:
+            raise RuntimeError(f"telegram file download failed: {response.status_code}")
+        mime = None
+        lower = str(file_path).lower()
+        if lower.endswith((".jpg", ".jpeg")):
+            mime = "image/jpeg"
+        elif lower.endswith(".png"):
+            mime = "image/png"
+        elif lower.endswith(".webp"):
+            mime = "image/webp"
+        return response.content, mime
+
+
 async def answer_pre_checkout_query(pre_checkout_query_id: str, ok: bool, error_message: str | None = None) -> None:
     if _telegram_stub_enabled():
         logger.info("telegram_stub_pre_checkout", extra={"ok": ok})

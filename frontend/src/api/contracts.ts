@@ -8,5 +8,7 @@ export const endpoints = {
   startPayment: (orderId: number) => `/api/orders/${orderId}/payment`,
   paymentStatus: (orderId: number) => `/api/orders/${orderId}/payment/status`,
   startFull: (orderId: number) => `/api/orders/${orderId}/full`,
-  ttsPreview: (orderId: number) => `/api/orders/${orderId}/tts-preview`
+  ttsPreview: (orderId: number) => `/api/orders/${orderId}/tts-preview`,
+  uploadPhoto: (orderId: number) => `/api/orders/${orderId}/photo`,
+  orderPhoto: (orderId: number) => `/api/orders/${orderId}/photo`
 };

@@ -22,6 +22,7 @@ services:
       - .env
     environment:
       PORT: "8000"
+      PYTHONPATH: /app
       VIDEO_STORAGE_DIR: /data/videos
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg2://postgres:postgres@db:5432/privet_avatar}
     ports:

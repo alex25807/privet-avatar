@@ -75,12 +75,73 @@ const styleOptions = [
 ];
 
 const fallbackAvatars: AvatarOption[] = [
-  { id: "avatar_casual_host", name: "Серьезный ведущий", default_voice_id: "voice_ru_m_1" },
-  { id: "avatar_fun_cartoon", name: "Мульт персонаж", default_voice_id: "voice_ru_f_1" },
-  { id: "avatar_soft_friendly", name: "Милый персонаж", default_voice_id: "voice_ru_f_2" },
-  { id: "avatar_business_speaker", name: "Бизнес-спикер", default_voice_id: "voice_ru_m_2" },
-  { id: "avatar_show_host", name: "Ведущий шоу", default_voice_id: "voice_ru_f_3" },
-  { id: "avatar_celebration_friend", name: "Праздничный друг", default_voice_id: "voice_ru_m_3" }
+  {
+    id: "ded_moroz",
+    name: "Дед Мороз",
+    default_voice_id: "voice_ru_m_1",
+    description: "Главный новогодний персонаж: тёплый, величественный, с искренним поздравлением.",
+    tags: ["Новый год", "зима", "хит сезона"],
+    category: "seasonal",
+    emoji: "🎅",
+    featured: true
+  },
+  {
+    id: "snegurochka",
+    name: "Снегурочка",
+    default_voice_id: "voice_ru_f_2",
+    description: "Нежная внучка Деда Мороза: снежная сказка, свет и душевные слова.",
+    tags: ["Новый год", "зима"],
+    category: "seasonal",
+    emoji: "❄️",
+    featured: true
+  },
+  {
+    id: "festive_cat",
+    name: "Праздничный кот",
+    default_voice_id: "voice_ru_f_1",
+    description: "Харизматичный кот в новогоднем колпаке — уют, юмор и вау-эффект.",
+    tags: ["Новый год", "кот"],
+    category: "seasonal",
+    emoji: "🐱",
+    featured: true
+  },
+  {
+    id: "solemn_host",
+    name: "Торжественный ведущий",
+    default_voice_id: "voice_ru_m_1",
+    description: "Для 23 февраля, юбилеев и корпоративов.",
+    tags: ["23 февраля", "корпоратив"],
+    category: "holiday",
+    emoji: "🎖️"
+  },
+  {
+    id: "spring_muse",
+    name: "Весенняя муза",
+    default_voice_id: "voice_ru_f_2",
+    description: "Цветочная атмосфера для 8 марта и дней рождения.",
+    tags: ["8 марта", "весна"],
+    category: "holiday",
+    emoji: "🌸"
+  },
+  {
+    id: "avatar_soft_friendly",
+    name: "Алина, ведущая",
+    default_voice_id: "voice_ru_f_2",
+    description: "Тёплая ведущая: душевно и искренне.",
+    tags: ["классика"],
+    category: "classic",
+    emoji: "🎤"
+  },
+  {
+    id: "custom_photo",
+    name: "Своё фото",
+    default_voice_id: "voice_ru_f_2",
+    description: "Оживим ваше фото: человек на снимке произнесёт поздравление.",
+    tags: ["своё фото"],
+    category: "custom",
+    emoji: "📷",
+    is_custom_photo: true
+  }
 ];
 
 const fallbackVoices: VoiceOption[] = [
@@ -99,7 +160,9 @@ const previewPalettes = [
   "linear-gradient(135deg, #1e4b49 0%, #2a7d77 55%, #99f4e6 100%)"
 ];
 
-const pickAvatarIcon = (name: string) => {
+const pickAvatarIcon = (avatar: AvatarOption | string) => {
+  if (typeof avatar !== "string" && avatar.emoji) return avatar.emoji;
+  const name = typeof avatar === "string" ? avatar : avatar.name;
   const words = name
     .split(/[ ,.-]+/)
     .map((part) => part.trim())
@@ -112,7 +175,9 @@ const pickAvatarIcon = (name: string) => {
   return initials || "AV";
 };
 
-const pickAvatarBackground = (avatarId: string) => {
+const pickAvatarBackground = (avatar: AvatarOption | string) => {
+  if (typeof avatar !== "string" && avatar.gradient) return avatar.gradient;
+  const avatarId = typeof avatar === "string" ? avatar : avatar.id;
   const hash = [...avatarId].reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
   return previewPalettes[hash % previewPalettes.length];
 };
@@ -145,6 +210,11 @@ const voiceGenderKey = (voice: VoiceOption): "male" | "female" | "unknown" => {
 
 
 const avatarMood = (avatar: AvatarOption) => {
+  if (avatar.is_custom_photo || avatar.category === "custom") return "Своё фото";
+  if (avatar.category === "seasonal") return "Хит сезона";
+  if (avatar.category === "holiday") return "Праздник";
+  const tag = avatar.tags?.[0];
+  if (tag) return tag;
   const normalized = `${avatar.id} ${avatar.name}`.toLowerCase();
   if (normalized.includes("business") || normalized.includes("бизнес") || normalized.includes("серьез")) {
     return "Деловой";
@@ -193,6 +263,9 @@ export const OrderWizardPage = () => {
   const [avatarQuery, setAvatarQuery] = useState("");
   const [voiceQuery, setVoiceQuery] = useState("");
   const [voiceFilter, setVoiceFilter] = useState<"all" | "male" | "female">("all");
+  const [photoPreviewUrl, setPhotoPreviewUrl] = useState<string | null>(null);
+  const [photoUploading, setPhotoUploading] = useState(false);
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
   const [assetsInfo, setAssetsInfo] = useState<string | null>(null);
   const [, setRefreshTick] = useState(0);
   const [, setPreviewElapsedSeconds] = useState(0);
@@ -275,6 +348,46 @@ export const OrderWizardPage = () => {
       avatar: avatarId,
       voice: prev.voice || avatar?.default_voice_id || prev.voice
     }));
+    if (!avatar?.is_custom_photo) {
+      setPhotoPreviewUrl(null);
+    }
+  };
+
+  const selectedIsCustomPhoto = (avatarId?: string) => {
+    const id = avatarId ?? draft.avatar;
+    const avatar = avatars.find((item) => item.id === id);
+    return Boolean(avatar?.is_custom_photo || id === "custom_photo");
+  };
+
+  const ensureOrderId = async (): Promise<number> => {
+    if (orderId) return orderId;
+    const created = await withRetry(() => api.createOrder(), 2);
+    setOrderId(created.order_id);
+    return created.order_id;
+  };
+
+  const uploadSelectedPhoto = async (file: File) => {
+    try {
+      setPhotoUploading(true);
+      setError(null);
+      const createdOrderId = await ensureOrderId();
+      const result = await api.uploadOrderPhoto(createdOrderId, file);
+      const localUrl = URL.createObjectURL(file);
+      setPhotoPreviewUrl(result.photo_url || localUrl);
+      if (!draft.avatar) {
+        setDraft((prev) => ({ ...prev, avatar: "custom_photo" }));
+      }
+      setRetryAction({ type: "none" });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "";
+      setError(
+        message && /[А-Яа-яЁё]/.test(message)
+          ? message
+          : "Не удалось загрузить фото. Нужен JPEG, PNG или WebP до 8 МБ."
+      );
+    } finally {
+      setPhotoUploading(false);
+    }
   };
 
   const voiceNameById = (voiceId?: string | null) =>
@@ -283,7 +396,11 @@ export const OrderWizardPage = () => {
   const filteredAvatars = useMemo(() => {
     const query = avatarQuery.trim().toLowerCase();
     if (!query) return avatars;
-    return avatars.filter((avatar) => `${avatar.name} ${avatar.id}`.toLowerCase().includes(query));
+    return avatars.filter((avatar) =>
+      `${avatar.name} ${avatar.id} ${avatar.description ?? ""} ${(avatar.tags ?? []).join(" ")}`
+        .toLowerCase()
+        .includes(query)
+    );
   }, [avatarQuery, avatars]);
 
   const filteredVoices = useMemo(() => {
@@ -321,6 +438,11 @@ export const OrderWizardPage = () => {
     try {
       setLoading(true);
       setError(null);
+      if (selectedIsCustomPhoto() && !photoPreviewUrl) {
+        setError("Загрузите фото, чтобы оживить его в видео.");
+        setLoading(false);
+        return;
+      }
       const createdOrderId = orderId ?? (await api.createOrder()).order_id;
       if (!orderId) {
         setOrderId(createdOrderId);
@@ -725,13 +847,13 @@ export const OrderWizardPage = () => {
             {assetsInfo ? <p className="asset-hint">{assetsInfo}</p> : null}
             <div>
               <div className="asset-header">
-                <p className="asset-title">Выберите аватар</p>
+                <p className="asset-title">Выберите персонажа</p>
                 <span className="asset-counter">{filteredAvatars.length} вариантов</span>
               </div>
               <label className="label">
-                Поиск по аватарам
+                Поиск по персонажам
                 <input
-                  placeholder="Например: ведущий, мульт, бизнес"
+                  placeholder="Например: Дед Мороз, кот, 8 марта, своё фото"
                   value={avatarQuery}
                   onChange={(event) => setAvatarQuery(event.target.value)}
                 />
@@ -741,24 +863,64 @@ export const OrderWizardPage = () => {
                   <button
                     key={avatar.id}
                     type="button"
-                    className={`asset-card ${draft.avatar === avatar.id ? "selected" : ""}`}
+                    className={`asset-card ${draft.avatar === avatar.id ? "selected" : ""} ${avatar.featured ? "featured" : ""}`}
                     onClick={() => chooseAvatar(avatar.id)}
                   >
-                    <span className="asset-preview" style={{ background: pickAvatarBackground(avatar.id) }}>
-                      <span aria-hidden="true">{pickAvatarIcon(avatar.name)}</span>
+                    <span className="asset-preview" style={{ background: pickAvatarBackground(avatar) }}>
+                      <span aria-hidden="true">{pickAvatarIcon(avatar)}</span>
                     </span>
                     <span className="asset-badge">{avatarMood(avatar)}</span>
                     <span className="asset-name">{avatar.name}</span>
+                    {avatar.description ? <span className="asset-desc">{avatar.description}</span> : null}
+                    <span className="asset-tags">
+                      {(avatar.tags ?? []).map((tag) => (
+                        <span key={tag} className="asset-tag">{tag}</span>
+                      ))}
+                    </span>
                     <span className="asset-meta">
-                      {avatar.default_voice_id
+                      {avatar.is_custom_photo
+                        ? "Загрузите JPEG, PNG или WebP"
+                        : avatar.default_voice_id
                         ? `Рекомендованный голос: ${voiceNameById(avatar.default_voice_id)}`
                         : "Персональный"}
                     </span>
                   </button>
                 ))}
               </div>
-              {!filteredAvatars.length ? <p className="asset-empty">По вашему запросу аватары не найдены.</p> : null}
+              {!filteredAvatars.length ? <p className="asset-empty">По вашему запросу персонажи не найдены.</p> : null}
             </div>
+            {selectedIsCustomPhoto() ? (
+              <div className="photo-upload">
+                <p className="asset-title">Оживить своё фото</p>
+                <p className="asset-hint">Портрет крупным планом, JPEG / PNG / WebP, до 8 МБ.</p>
+                <input
+                  ref={photoInputRef}
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  hidden
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    if (file) void uploadSelectedPhoto(file);
+                    event.target.value = "";
+                  }}
+                />
+                <div className="photo-upload-row">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    onClick={() => photoInputRef.current?.click()}
+                    disabled={loading || photoUploading}
+                  >
+                    {photoUploading ? "Загружаем..." : photoPreviewUrl ? "Заменить фото" : "Загрузить фото"}
+                  </Button>
+                  {photoPreviewUrl ? (
+                    <img src={photoPreviewUrl} alt="Загруженное фото" className="photo-thumb" />
+                  ) : (
+                    <span className="photo-placeholder" aria-hidden="true">📷</span>
+                  )}
+                </div>
+              </div>
+            ) : null}
             <div>
               <div className="asset-header">
                 <p className="asset-title">Выберите голос</p>
@@ -810,7 +972,16 @@ export const OrderWizardPage = () => {
               </div>
               {!filteredVoices.length ? <p className="asset-empty">По вашему запросу голоса не найдены.</p> : null}
             </div>
-            <Button type="submit" disabled={loading || !draft.avatar || !draft.voice}>
+            <Button
+              type="submit"
+              disabled={
+                loading ||
+                photoUploading ||
+                !draft.avatar ||
+                !draft.voice ||
+                (selectedIsCustomPhoto() && !photoPreviewUrl)
+              }
+            >
               {loading ? "Отправляем..." : "Продолжить"}
             </Button>
           </form>

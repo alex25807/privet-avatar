@@ -5,6 +5,40 @@ import { mockApi } from "./mockApi";
 
 type HttpMethod = "GET" | "POST" | "PATCH";
 
+const uploadPhoto = async (orderId: number, file: File): Promise<{ ok: boolean; photo_url: string }> => {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 30000);
+  try {
+    const form = new FormData();
+    form.append("file", file);
+    const response = await fetch(`${config.apiBaseUrl}${endpoints.uploadPhoto(orderId)}`, {
+      method: "POST",
+      signal: controller.signal,
+      body: form
+    });
+    if (!response.ok) {
+      let detail = `API error: ${response.status}`;
+      try {
+        const body = (await response.json()) as { detail?: string };
+        if (typeof body.detail === "string" && body.detail) {
+          detail = body.detail;
+        }
+      } catch {
+        // keep status message
+      }
+      throw new Error(detail);
+    }
+    return (await response.json()) as { ok: boolean; photo_url: string };
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") {
+      throw new Error("timeout");
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+};
+
 const request = async <T>(path: string, method: HttpMethod, body?: unknown): Promise<T> => {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10000);
@@ -73,6 +107,7 @@ export const api = config.useMockApi
       startPayment: mockApi.startPayment,
       getPaymentStatus: mockApi.getPaymentStatus,
       startFull: mockApi.startFull,
+      uploadOrderPhoto: mockApi.uploadOrderPhoto,
       pollPreview: (orderId: number) => pollUntil(orderId, "preview_status", 180000),
       pollFull: (orderId: number) => pollUntil(orderId, "full_status", 600000),
       pollPayment: (orderId: number) => pollPaymentUntilPaid(orderId, 30000)
@@ -91,6 +126,7 @@ export const api = config.useMockApi
       getPaymentStatus: (orderId: number) =>
         request<PaymentStatusResponse>(endpoints.paymentStatus(orderId), "GET"),
       startFull: (orderId: number) => request<void>(endpoints.startFull(orderId), "POST"),
+      uploadOrderPhoto: (orderId: number, file: File) => uploadPhoto(orderId, file),
       pollPreview: (orderId: number) => pollUntil(orderId, "preview_status", 180000),
       pollFull: (orderId: number) => pollUntil(orderId, "full_status", 600000),
       pollPayment: (orderId: number) => pollPaymentUntilPaid(orderId, 30000)

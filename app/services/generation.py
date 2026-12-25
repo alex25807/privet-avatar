@@ -11,11 +11,13 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import settings
 from app.db import SessionLocal
-from app.models import GenerationJob
+from app.models import GenerationJob, VideoOrder
+from app.services.demo_catalog import is_custom_photo_avatar
+from app.services.photo_upload import PhotoUploadError, read_photo_jpeg
 from app.services.speech_split import split_spoken_segments
 from app.services.veo_prompt import build_veo_speech_prompt, clip_duration_for_kind
 from app.services.video_providers import VideoHandle, VideoProvider, VideoRequest, get_video_provider
-from app.services.video_stitch import stitch_mp4_clips
+from app.services.video_stitch import extract_last_frame_jpeg, stitch_mp4_clips
 from app.services.video_storage import job_file_path, public_video_url, save_video_bytes, storage_dir
 
 logger = logging.getLogger(__name__)
@@ -203,11 +205,16 @@ class GenerationService:
                 return False, False
 
             provider = self._provider()
+            first_frame = self._order_photo_jpeg(db, row.order_id, row.avatar_id)
             try:
                 if self._should_stitch_full(provider, row.kind):
-                    result_url, local_path = self._render_stitched_full(row, provider, text)
+                    result_url, local_path = self._render_stitched_full(
+                        row, provider, text, first_frame_jpeg=first_frame
+                    )
                 else:
-                    handle = self._submit_or_resume(db, row, provider, text)
+                    handle = self._submit_or_resume(
+                        db, row, provider, text, first_frame_jpeg=first_frame
+                    )
                     if handle.status != "done":
                         handle = self._poll_until_done(provider, handle)
                     result_url, local_path = self._persist_if_needed(job_id, provider, handle)
@@ -231,6 +238,18 @@ class GenerationService:
     def _should_stitch_full(self, provider: VideoProvider, kind: str) -> bool:
         return provider.name == "proxyapi" and kind == "full" and settings.video_full_clip_count > 1
 
+    def _order_photo_jpeg(self, db: Session, order_id: int, avatar_id: str | None) -> bytes | None:
+        order = db.get(VideoOrder, order_id)
+        custom = is_custom_photo_avatar(avatar_id or (order.avatar if order else None))
+        if not custom:
+            return None
+        if not order or not order.photo_path:
+            raise RuntimeError("для режима «Своё фото» нужно загрузить фотографию")
+        try:
+            return read_photo_jpeg(order.photo_path)
+        except PhotoUploadError as exc:
+            raise RuntimeError(str(exc)) from exc
+
     def _prompt_for_provider(
         self,
         provider: VideoProvider,
@@ -239,6 +258,7 @@ class GenerationService:
         *,
         clip_index: int = 0,
         clip_count: int = 1,
+        photo_mode: bool = False,
     ) -> str:
         if provider.name != "proxyapi":
             return text
@@ -247,6 +267,7 @@ class GenerationService:
             avatar_id,
             clip_index=clip_index,
             clip_count=clip_count,
+            photo_mode=photo_mode or is_custom_photo_avatar(avatar_id),
         )
 
     def _submit_or_resume(
@@ -255,17 +276,24 @@ class GenerationService:
         row: GenerationJob,
         provider: VideoProvider,
         text: str,
+        first_frame_jpeg: bytes | None = None,
     ) -> VideoHandle:
         if row.provider_job_id:
             return provider.get_status(row.provider_job_id)
 
         duration = clip_duration_for_kind(row.kind) if provider.name == "proxyapi" else None
         request = VideoRequest(
-            text=self._prompt_for_provider(provider, text, row.avatar_id),
+            text=self._prompt_for_provider(
+                provider,
+                text,
+                row.avatar_id,
+                photo_mode=bool(first_frame_jpeg) and is_custom_photo_avatar(row.avatar_id),
+            ),
             kind=row.kind,
             avatar_id=row.avatar_id,
             voice_id=row.voice_id,
             duration_seconds=duration,
+            first_frame_jpeg=first_frame_jpeg,
         )
         handle = provider.submit(request)
         row.provider_job_id = handle.provider_job_id
@@ -285,6 +313,8 @@ class GenerationService:
         voice_id: str | None,
         clip_index: int,
         clip_count: int,
+        first_frame_jpeg: bytes | None = None,
+        photo_mode: bool = False,
     ) -> bytes:
         duration = clip_duration_for_kind(kind) if provider.name == "proxyapi" else None
         request = VideoRequest(
@@ -294,11 +324,13 @@ class GenerationService:
                 avatar_id,
                 clip_index=clip_index,
                 clip_count=clip_count,
+                photo_mode=photo_mode or is_custom_photo_avatar(avatar_id),
             ),
             kind=kind,
             avatar_id=avatar_id,
             voice_id=voice_id,
             duration_seconds=duration,
+            first_frame_jpeg=first_frame_jpeg,
         )
         handle = provider.submit(request)
         if handle.status == "failed":
@@ -315,11 +347,14 @@ class GenerationService:
         row: GenerationJob,
         provider: VideoProvider,
         text: str,
+        first_frame_jpeg: bytes | None = None,
     ) -> tuple[str, str]:
         clip_count = max(int(settings.video_full_clip_count), 1)
         segments = split_spoken_segments(text, clip_count)
         clip_paths: list[Path] = []
         work_dir = storage_dir()
+        continuity_frame = first_frame_jpeg
+        photo_mode = is_custom_photo_avatar(row.avatar_id)
         try:
             for index, segment in enumerate(segments):
                 try:
@@ -331,6 +366,8 @@ class GenerationService:
                         voice_id=row.voice_id,
                         clip_index=index,
                         clip_count=clip_count,
+                        first_frame_jpeg=continuity_frame,
+                        photo_mode=photo_mode,
                     )
                 except Exception as exc:
                     raise RuntimeError(
@@ -339,6 +376,15 @@ class GenerationService:
                 clip_path = work_dir / f"{row.id}.clip{index}.mp4"
                 clip_path.write_bytes(data)
                 clip_paths.append(clip_path)
+                if index < clip_count - 1:
+                    extracted = extract_last_frame_jpeg(clip_path)
+                    if extracted:
+                        continuity_frame = extracted
+                    else:
+                        logger.warning(
+                            "last_frame_extract_skipped",
+                            extra={"job_id": row.id, "clip_index": index},
+                        )
 
             output = job_file_path(row.id)
             stitch_mp4_clips(clip_paths, output)

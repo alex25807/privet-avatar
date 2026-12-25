@@ -7,6 +7,7 @@ class UserState(str, Enum):
     OCCASION = "occasion"
     STYLE = "style"
     AVATAR = "avatar"
+    PHOTO_WAIT = "photo_wait"
     VOICE = "voice"
     DESCRIPTION = "description"
     PREVIEW_REQUESTED = "preview_requested"

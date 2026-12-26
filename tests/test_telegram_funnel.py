@@ -118,6 +118,13 @@ def test_provider_generates_native_audio_only_for_veo():
     assert telegram_api.voice_selection_required() is True
     settings.video_provider = "proxyapi"
     assert telegram_api.voice_selection_required() is False
+    kb = telegram_api.voice_step_keyboard()
+    labels = [btn["text"] for row in kb["inline_keyboard"] for btn in row]
+    assert any("Тёплый" in label for label in labels)
+    assert any("Весёл" in label for label in labels)
+    heygen_kb = telegram_api._kb_voice()
+    heygen_labels = [btn["text"] for row in heygen_kb["inline_keyboard"] for btn in row]
+    assert any("Надя" in label or "Андрей" in label for label in heygen_labels)
 
 
 def test_send_video_uploads_local_mp4_as_multipart(tmp_path, monkeypatch):
@@ -479,7 +486,7 @@ def test_full_generation_uses_approved_script(db_session):
     assert started == [approved]
 
 
-def test_photo_intake_skips_voice_when_veo_is_active(client, db_session, monkeypatch):
+def test_photo_intake_shows_veo_voice_mood_picker(client, db_session, monkeypatch):
     from app.services.demo_catalog import CUSTOM_PHOTO_AVATAR_ID
     from tests.test_seasonal_catalog_and_photo import _jpeg_bytes
 
@@ -507,5 +514,57 @@ def test_photo_intake_skips_voice_when_veo_is_active(client, db_session, monkeyp
     assert response.status_code == 200
     db_session.expire_all()
     state = db_session.execute(select(UserStateModel).where(UserStateModel.user_id == user.id)).scalar_one()
+    assert state.state == UserState.VOICE.value
+    last = messages[-1]
+    assert "голосом" in last["text"].lower()
+    dumped = json.dumps(last.get("reply_markup"), ensure_ascii=False)
+    assert "Мужской тёплый" in dumped
+    assert "Женский тёплый" in dumped
+    assert "Весёл" in dumped
+
+
+def test_veo_character_mood_callback_persists_on_order(client, db_session, monkeypatch):
+    settings.video_provider = "proxyapi"
+    settings.video_generate_audio = True
+    user, order, state = _seed(db_session, telegram_user_id=702, chat_id=1702)
+    state.state = UserState.VOICE.value
+    db_session.commit()
+    messages: list[dict] = []
+    _patch_telegram(monkeypatch, messages)
+
+    response = client.post(
+        "/telegram/webhook",
+        json=_callback_payload(user, order, "vm:playful"),
+        headers=HEADERS,
+    )
+    assert response.status_code == 200
+    db_session.expire_all()
+    refreshed = db_session.get(VideoOrder, order.id)
+    state = db_session.execute(select(UserStateModel).where(UserStateModel.user_id == user.id)).scalar_one()
+    assert refreshed.voice == "veo_mood_playful"
     assert state.state == UserState.DESCRIPTION.value
-    assert "опишите получателя" in messages[-1]["text"].lower()
+    assert "Весёл" in messages[-1]["text"]
+
+
+def test_veo_photo_voice_callback_persists_on_order(client, db_session, monkeypatch):
+    from app.services.demo_catalog import CUSTOM_PHOTO_AVATAR_ID
+
+    settings.video_provider = "proxyapi"
+    settings.video_generate_audio = True
+    user, order, state = _seed(db_session, telegram_user_id=703, chat_id=1703)
+    state.state = UserState.VOICE.value
+    order.avatar = CUSTOM_PHOTO_AVATAR_ID
+    db_session.commit()
+    messages: list[dict] = []
+    _patch_telegram(monkeypatch, messages)
+
+    response = client.post(
+        "/telegram/webhook",
+        json=_callback_payload(user, order, "vv:male_warm"),
+        headers=HEADERS,
+    )
+    assert response.status_code == 200
+    db_session.expire_all()
+    refreshed = db_session.get(VideoOrder, order.id)
+    assert refreshed.voice == "veo_photo_male_warm"
+    assert "Мужской" in messages[-1]["text"]

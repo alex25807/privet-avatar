@@ -17,6 +17,7 @@ from app.services.demo_catalog import (
     SPRING_MUSE_AVATAR_ID,
     is_custom_photo_avatar,
 )
+from app.services.veo_delivery import resolve_veo_delivery, voice_instruction_for_veo
 
 VEO_ALLOWED_CLIP_DURATIONS = frozenset({4, 6, 8})
 
@@ -288,20 +289,30 @@ def build_veo_speech_prompt(
     clip_index: int = 0,
     clip_count: int = 1,
     photo_mode: bool | None = None,
+    voice_id: str | None = None,
 ) -> str:
     """Build a Veo prompt that locks appearance, festive setting, and exact Russian line."""
     if photo_mode is None:
         photo_mode = is_custom_photo_avatar(avatar_id)
     if photo_mode:
         return build_photo_animation_prompt(
-            speech_text, clip_index=clip_index, clip_count=clip_count
+            speech_text,
+            clip_index=clip_index,
+            clip_count=clip_count,
+            voice_id=voice_id,
         )
     look = resolve_avatar_look(avatar_id)
     speech = _escape_speech(speech_text)
     continuity = _continuity_clause(clip_index, clip_count)
+    delivery = resolve_veo_delivery(voice_id)
+    voice_line = voice_instruction_for_veo(
+        character_voice_hint=look.voice_hint,
+        delivery=delivery,
+        photo=False,
+    )
     return (
         f"A realistic medium close-up portrait of {look.visual}, {look.setting}, "
-        f"{FRAMING}: \"{speech}\".{continuity}"
+        f"{FRAMING} in a {voice_line}: \"{speech}\".{continuity}"
     )
 
 
@@ -310,6 +321,7 @@ def build_photo_animation_prompt(
     *,
     clip_index: int = 0,
     clip_count: int = 1,
+    voice_id: str | None = None,
 ) -> str:
     """Animate the uploaded photo: the person on it speaks the greeting in Russian."""
     speech = _escape_speech(speech_text)
@@ -324,9 +336,15 @@ def build_photo_animation_prompt(
                 " Continue the greeting seamlessly from the previous shot, without "
                 "changing the person or the room."
             )
+    delivery = resolve_veo_delivery(voice_id, photo=True) or resolve_veo_delivery(voice_id)
+    voice_line = voice_instruction_for_veo(
+        character_voice_hint="",
+        delivery=delivery,
+        photo=True,
+    )
     return (
         "Photorealistic image-to-video from the provided first-frame photograph. "
-        f"{PHOTO_FRAMING}: \"{speech}\". "
+        f"{PHOTO_FRAMING} in a {voice_line}: \"{speech}\". "
         "Subtle natural motion only: gentle breathing, a warm smile, small head movement, "
         "no morphing, no extra people, no text overlay."
         f"{continuity}"

@@ -13,6 +13,7 @@ from app.services.moderation import (
     has_forbidden_content,
     sanitize_tts_text,
 )
+from app.services.veo_delivery import resolve_veo_delivery
 
 logger = logging.getLogger(__name__)
 
@@ -113,13 +114,27 @@ def _detect_occasion_type(occasion: str, description: str) -> str:
     return "other"
 
 
-def _detect_style(style: str) -> str:
+def _detect_style(style: str, voice: str = "") -> str:
+    delivery = resolve_veo_delivery(voice)
+    if delivery:
+        return delivery.llm_style
     s = (style or "").lower()
-    if any(k in s for k in ["юмор", "fun", "смеш"]):
+    if any(k in s for k in ["юмор", "fun", "смеш", "весёл", "энергич", "playful"]):
         return "fun"
-    if any(k in s for k in ["официал", "делов", "formal"]):
+    if any(k in s for k in ["официал", "делов", "formal", "торжествен", "ceremonial"]):
         return "formal"
     return "warm"
+
+
+def script_context_for_order(order: VideoOrder) -> dict[str, str]:
+    """Resolved style / gender / delivery used by gpt-4o and the fallback writer."""
+    delivery = resolve_veo_delivery(order.voice or "")
+    return {
+        "style": _detect_style(order.style or "", order.voice or ""),
+        "narrator_gender": _resolve_narrator_gender(order.voice or "", order.avatar or ""),
+        "delivery_mood": delivery.mood if delivery else "inherit",
+        "delivery_voice": (delivery.voice_label_en or delivery.label) if delivery else "",
+    }
 
 
 def _detect_avatar_type(avatar: str) -> str:
@@ -134,6 +149,10 @@ def _detect_avatar_type(avatar: str) -> str:
 def _resolve_narrator_gender(voice_id: str, avatar_id: str) -> str:
     """Return 'male', 'female', or 'unknown' based on the selected voice/avatar."""
     from app.services.demo_catalog import DEMO_VOICES, DEMO_AVATARS  # noqa: PLC0415
+
+    delivery = resolve_veo_delivery(voice_id)
+    if delivery and delivery.gender in {"male", "female"}:
+        return delivery.gender
 
     # 1. Try voice_id lookup in demo catalog
     for v in DEMO_VOICES:
@@ -165,7 +184,7 @@ class AiService:
         extra_user_instruction: str = "",
     ) -> str:
         preferred_name = _extract_preferred_name(order.description_raw or "")
-        narrator_gender = _resolve_narrator_gender(order.voice or "", order.avatar or "")
+        narrator_gender = script_context_for_order(order)["narrator_gender"]
         if settings.ai_provider == "openai" and settings.ai_api_key:
             try:
                 text = self._generate_openai(
@@ -210,7 +229,7 @@ class AiService:
         has_name = name and name != "друг"
         person = name if has_name else "дорогой друг"
         occasion = (order.occasion or "этот особый день").strip()
-        style = (order.style or "теплый").lower().strip()
+        style = _detect_style(order.style or "теплый", order.voice or "")
         recipient_type = _detect_recipient_type(order.recipient or "", order.description_raw or "")
 
         # Gender-aware short adjectives
@@ -221,8 +240,8 @@ class AiService:
                 return male
             return neutral or male
 
-        is_formal = any(k in style for k in ["официал", "делов", "formal"])
-        is_fun = any(k in style for k in ["юмор", "fun", "смеш", "дерзк", "прикол"])
+        is_formal = style == "formal" or any(k in style for k in ["официал", "делов", "formal", "торжествен"])
+        is_fun = style == "fun" or any(k in style for k in ["юмор", "fun", "смеш", "дерзк", "прикол", "весёл", "энергич"])
 
         if is_preview:
             if is_formal and has_name:
@@ -274,7 +293,8 @@ class AiService:
         description = order.description_raw or ""
         recipient_type = _detect_recipient_type(order.recipient or "", description)
         occasion_type = _detect_occasion_type(order.occasion or "", description)
-        style = _detect_style(order.style or "")
+        ctx = script_context_for_order(order)
+        style = ctx["style"]
         avatar_type = _detect_avatar_type(order.avatar or "")
         occasion_text = order.occasion or ""
 
@@ -286,7 +306,9 @@ class AiService:
             occasion_text=occasion_text,
             style=style,
             avatar_type=avatar_type,
-            narrator_gender=narrator_gender,
+            narrator_gender=ctx["narrator_gender"] or narrator_gender,
+            delivery_mood=ctx["delivery_mood"],
+            delivery_voice=ctx["delivery_voice"],
         )
         user_prompt = (
             PREVIEW_PROMPT_TEMPLATE

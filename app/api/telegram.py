@@ -30,6 +30,13 @@ from app.services.telegram import (
 from app.services.metrics import payment_conversion, step_drops, step_entries
 from app.services.video_providers import provider_generates_native_audio
 from app.services.video_storage import resolve_local_video_path
+from app.services.veo_delivery import (
+    MOOD_CHOICES,
+    PHOTO_CHOICES,
+    default_veo_delivery,
+    resolve_veo_delivery,
+    resolve_veo_delivery_from_text,
+)
 from app.state_machine import OrderStatus, UserState
 
 router = APIRouter(prefix="/telegram", tags=["telegram"])
@@ -95,6 +102,47 @@ def _kb_voice() -> dict:
     return _kb(rows)
 
 
+def _kb_veo_photo_voice() -> dict:
+    return _kb([
+        [(PHOTO_CHOICES[0].label, "vv:male_warm"), (PHOTO_CHOICES[1].label, "vv:female_warm")],
+        [(PHOTO_CHOICES[2].label, "vv:playful")],
+        [(PHOTO_CHOICES[3].label, "vv:ceremonial"), (PHOTO_CHOICES[4].label, "vv:humor")],
+    ])
+
+
+def _kb_veo_character_mood() -> dict:
+    return _kb([
+        [(MOOD_CHOICES[0].label, "vm:warm"), (MOOD_CHOICES[1].label, "vm:playful")],
+        [(MOOD_CHOICES[2].label, "vm:ceremonial"), (MOOD_CHOICES[3].label, "vm:humor")],
+    ])
+
+
+def voice_step_keyboard(order: VideoOrder | None = None) -> dict:
+    if provider_generates_native_audio():
+        if order and is_custom_photo_avatar(order.avatar):
+            return _kb_veo_photo_voice()
+        return _kb_veo_character_mood()
+    return _kb_voice()
+
+
+def voice_step_prompt(order: VideoOrder | None = None) -> str:
+    if provider_generates_native_audio():
+        if order and is_custom_photo_avatar(order.avatar):
+            lines = [
+                "Каким голосом оживить фото? Нажмите кнопку — это задаст тембр и настроение речи:",
+            ]
+            for i, item in enumerate(PHOTO_CHOICES, 1):
+                lines.append(f"{i}. {item.label}")
+            return "\n".join(lines)
+        lines = [
+            "Как персонаж должен произнести поздравление? Голос персонажа сохранится, выберите подачу:",
+        ]
+        for i, item in enumerate(MOOD_CHOICES, 1):
+            lines.append(f"{i}. {item.label}")
+        return "\n".join(lines)
+    return _voice_menu()
+
+
 def format_price_rub(minor_units: int | None) -> str:
     amount = max(int(minor_units or settings.order_price_minor_units), 0)
     return f"{amount // 100} ₽"
@@ -126,7 +174,7 @@ def _kb_after_preview(price_label: str) -> dict:
 
 
 def voice_selection_required() -> bool:
-    """Skip the voice step when Veo already generates native audio."""
+    """True when the HeyGen/catalog voice picker should be shown (not Veo mood)."""
     return not provider_generates_native_audio()
 
 
@@ -138,6 +186,7 @@ def preview_available(user: User) -> bool:
 def _kb_for_state(
     state: str,
     *,
+    order: VideoOrder | None = None,
     preview_available_flag: bool = True,
     price_label: str | None = None,
 ) -> dict | None:
@@ -148,7 +197,7 @@ def _kb_for_state(
         UserState.STYLE.value: _kb_style(),
         UserState.AVATAR.value: _kb_avatar(),
         UserState.PHOTO_WAIT.value: None,
-        UserState.VOICE.value: _kb_voice(),
+        UserState.VOICE.value: voice_step_keyboard(order),
         UserState.SCRIPT_REVIEW.value: _kb_script_review(
             preview_available=preview_available_flag,
             price_label=label,
@@ -273,11 +322,13 @@ def _apply_default_voice(order: VideoOrder) -> None:
             return
 
 
+def apply_veo_delivery(order: VideoOrder, profile) -> None:
+    order.voice = profile.id
+
+
 def _after_character_ready(order: VideoOrder) -> tuple[UserState, str]:
     _apply_default_voice(order)
-    if voice_selection_required():
-        return UserState.VOICE, _q(UserState.VOICE.value)
-    return UserState.DESCRIPTION, _q(UserState.DESCRIPTION.value)
+    return UserState.VOICE, voice_step_prompt(order)
 
 
 def store_approved_script(order: VideoOrder, full_script: str) -> tuple[str, str]:
@@ -345,14 +396,14 @@ def preview_sales_copy(order: VideoOrder) -> str:
     ])
 
 
-def _q(state: str) -> str:
+def _q(state: str, order: VideoOrder | None = None) -> str:
     return {
         UserState.RECIPIENT.value:   "Кому адресовано поздравление?",
         UserState.OCCASION.value:    "По какому поводу поздравляем?",
         UserState.STYLE.value:       "Какой стиль поздравления выбираем?",
         UserState.AVATAR.value:      _avatar_menu(),
         UserState.PHOTO_WAIT.value:  _photo_prompt(),
-        UserState.VOICE.value:       _voice_menu(),
+        UserState.VOICE.value:       voice_step_prompt(order),
         UserState.DESCRIPTION.value: (
             "Отлично! Теперь опишите получателя 🖊\n\n"
             "Напишите:\n"
@@ -373,6 +424,7 @@ def _q(state: str) -> str:
 def _resume_keyboard(state: str, user: User, order: VideoOrder) -> dict | None:
     return _kb_for_state(
         state,
+        order=order,
         preview_available_flag=preview_available(user),
         price_label=_price_label(order),
     )
@@ -657,6 +709,19 @@ def _transition_text_input(order: VideoOrder, state_model: UserStateModel, text:
         return current, _photo_prompt()
     if current == UserState.VOICE:
         skip_words = {"дальше", "пропустить", "ok", "ок", "далее", "продолжить", "любой"}
+        if provider_generates_native_audio():
+            photo = is_custom_photo_avatar(order.avatar)
+            if text.strip().lower() in skip_words:
+                apply_veo_delivery(order, default_veo_delivery(photo=photo))
+                return UserState.DESCRIPTION, _q(UserState.DESCRIPTION.value)
+            profile = resolve_veo_delivery_from_text(text, photo=photo)
+            if not profile:
+                return current, (
+                    "Не распознал выбор. Нажмите кнопку или напишите номер:\n\n"
+                    + voice_step_prompt(order)
+                )
+            apply_veo_delivery(order, profile)
+            return UserState.DESCRIPTION, _q(UserState.DESCRIPTION.value)
         if text.strip().lower() in skip_words:
             return UserState.DESCRIPTION, _q(UserState.DESCRIPTION.value)
         voice_id = _resolve_voice(text)
@@ -736,13 +801,36 @@ async def _handle_callback(
                 set_user_state(db, user.id, next_state, order.id)
                 db.commit()
                 prefix = f"Аватар выбран: {av.name}\n\n"
-                kb = _kb_for_state(next_state.value)
+                kb = _kb_for_state(next_state.value, order=order)
                 await send_message(chat_id, prefix + reply, reply_markup=kb)
+        return
+
+    if data.startswith("vv:") or data.startswith("vm:"):
+        profile = resolve_veo_delivery(data) or resolve_veo_delivery_from_text(
+            data, photo=is_custom_photo_avatar(order.avatar)
+        )
+        if not profile:
+            await send_message(chat_id, voice_step_prompt(order), reply_markup=voice_step_keyboard(order))
+            return
+        apply_veo_delivery(order, profile)
+        db.commit()
+        set_user_state(db, user.id, UserState.DESCRIPTION, order.id)
+        db.commit()
+        await send_message(
+            chat_id,
+            f"Подача выбрана: {profile.label}\n\n" + _q(UserState.DESCRIPTION.value),
+        )
         return
 
     if data.startswith("vo:"):
         val = data[3:]
         if val == "skip":
+            if provider_generates_native_audio():
+                apply_veo_delivery(
+                    order,
+                    default_veo_delivery(photo=is_custom_photo_avatar(order.avatar)),
+                )
+                db.commit()
             set_user_state(db, user.id, UserState.DESCRIPTION, order.id)
             db.commit()
             await send_message(chat_id, _q(UserState.DESCRIPTION.value))
@@ -935,7 +1023,7 @@ async def telegram_webhook(
             await send_message(
                 chat_id,
                 prefix + reply,
-                reply_markup=_kb_for_state(next_state.value),
+                reply_markup=_kb_for_state(next_state.value, order=order),
             )
             return {"ok": True}
         if not text:
@@ -973,7 +1061,7 @@ async def telegram_webhook(
                 chat_id,
                 "У вас уже есть незавершённый заказ.\n\n"
                 "Напишите «заново» чтобы начать с нуля, или продолжите — "
-                f"текущий шаг:\n{_q(current_state.value)}",
+                f"текущий шаг:\n{_q(current_state.value, order)}",
                 reply_markup=_resume_keyboard(current_state.value, user, order),
             )
             return {"ok": True}

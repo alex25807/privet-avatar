@@ -261,6 +261,7 @@ class GenerationService:
         clip_index: int = 0,
         clip_count: int = 1,
         photo_mode: bool = False,
+        voice_id: str | None = None,
     ) -> str:
         if provider.name != "proxyapi":
             return text
@@ -270,6 +271,7 @@ class GenerationService:
             clip_index=clip_index,
             clip_count=clip_count,
             photo_mode=photo_mode or is_custom_photo_avatar(avatar_id),
+            voice_id=voice_id,
         )
 
     def _submit_or_resume(
@@ -290,6 +292,7 @@ class GenerationService:
                 text,
                 row.avatar_id,
                 photo_mode=bool(first_frame_jpeg) and is_custom_photo_avatar(row.avatar_id),
+                voice_id=row.voice_id,
             ),
             kind=row.kind,
             avatar_id=row.avatar_id,
@@ -327,6 +330,7 @@ class GenerationService:
                 clip_index=clip_index,
                 clip_count=clip_count,
                 photo_mode=photo_mode or is_custom_photo_avatar(avatar_id),
+                voice_id=voice_id,
             ),
             kind=kind,
             avatar_id=avatar_id,

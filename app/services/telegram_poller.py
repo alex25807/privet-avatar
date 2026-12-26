@@ -13,6 +13,7 @@ import httpx
 
 from app.config import settings
 from app.db import SessionLocal
+from app.services.telegram import register_bot_menu
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +76,7 @@ async def run_poller() -> None:
         timeout=httpx.Timeout(connect=8.0, read=_POLL_TIMEOUT + 5, write=8.0, pool=5.0)
     ) as client:
         await _delete_webhook(client)
+        await register_bot_menu()
 
         while True:
             try:

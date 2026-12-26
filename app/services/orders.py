@@ -53,19 +53,23 @@ def create_order(db: Session, user_id: int, telegram_chat_id: int) -> VideoOrder
     return order
 
 
+def get_latest_order(db: Session, user_id: int) -> VideoOrder | None:
+    return (
+        db.execute(
+            select(VideoOrder)
+            .where(VideoOrder.user_id == user_id)
+            .order_by(desc(VideoOrder.created_at), desc(VideoOrder.id))
+            .limit(1)
+        )
+        .scalar_one_or_none()
+    )
+
+
 def get_active_or_create_order(
     db: Session, user_id: int, telegram_chat_id: int, force_new: bool = False
 ) -> VideoOrder:
     if not force_new:
-        order = (
-            db.execute(
-                select(VideoOrder)
-                .where(VideoOrder.user_id == user_id)
-                .order_by(desc(VideoOrder.created_at))
-                .limit(1)
-            )
-            .scalar_one_or_none()
-        )
+        order = get_latest_order(db, user_id)
         if order and order.status not in {OrderStatus.FULL_DONE.value, OrderStatus.CANCELLED.value}:
             return order
     return create_order(db, user_id, telegram_chat_id)

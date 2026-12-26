@@ -318,6 +318,10 @@ def test_alembic_0005_adds_photo_path_on_sqlite(tmp_path, monkeypatch):
         conn.commit()
         value = conn.execute(text("SELECT photo_path FROM video_orders")).scalar_one()
         assert value.endswith("1.jpg")
+    user_columns = {col["name"] for col in inspect(engine).get_columns("users")}
+    assert "free_preview_count" in user_columns
     command.downgrade(cfg, "0004_generation_jobs_and_price")
     columns_after = {col["name"] for col in inspect(engine).get_columns("video_orders")}
     assert "photo_path" not in columns_after
+    user_columns_after = {col["name"] for col in inspect(engine).get_columns("users")}
+    assert "free_preview_count" not in user_columns_after

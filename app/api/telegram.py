@@ -8,23 +8,35 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db import SessionLocal, get_db
-from app.models import UserStateModel, VideoOrder
+from app.models import User, UserStateModel, VideoOrder
 from app.services.ai import ai_service
 from app.services.demo_catalog import DEMO_AVATARS, DEMO_VOICES, is_custom_photo_avatar
-from app.services.generation import generation_service
+from app.services.generation import JobResult, generation_service
 from app.services.messages import FULL_FAILED_USER_MESSAGE, PREVIEW_FAILED_USER_MESSAGE
 from app.services.moderation import apply_safe_constraints, has_forbidden_content
 from app.services.orders import ensure_user_state, get_active_or_create_order, get_or_create_user, set_user_state
 from app.services.photo_upload import PhotoUploadError, save_order_photo
+from app.services.speech_split import split_hook_and_continuation
 from app.services.telegram import (
+    TELEGRAM_VIDEO_CAPTION_LIMIT,
     answer_callback_query,
     answer_pre_checkout_query,
     download_telegram_file,
     extract_photo_file_id,
     send_invoice,
     send_message,
+    send_video,
 )
 from app.services.metrics import payment_conversion, step_drops, step_entries
+from app.services.video_providers import provider_generates_native_audio
+from app.services.video_storage import resolve_local_video_path
+from app.services.veo_delivery import (
+    MOOD_CHOICES,
+    PHOTO_CHOICES,
+    default_veo_delivery,
+    resolve_veo_delivery,
+    resolve_veo_delivery_from_text,
+)
 from app.state_machine import OrderStatus, UserState
 
 router = APIRouter(prefix="/telegram", tags=["telegram"])
@@ -90,21 +102,107 @@ def _kb_voice() -> dict:
     return _kb(rows)
 
 
-def _kb_after_preview() -> dict:
+def _kb_veo_photo_voice() -> dict:
     return _kb([
-        [("✅ Нравится — оплатить", "adj:pay"), ("✏️ Изменить текст", "adj:redo")],
+        [(PHOTO_CHOICES[0].label, "vv:male_warm"), (PHOTO_CHOICES[1].label, "vv:female_warm")],
+        [(PHOTO_CHOICES[2].label, "vv:playful")],
+        [(PHOTO_CHOICES[3].label, "vv:ceremonial"), (PHOTO_CHOICES[4].label, "vv:humor")],
     ])
 
 
-def _kb_for_state(state: str) -> dict | None:
+def _kb_veo_character_mood() -> dict:
+    return _kb([
+        [(MOOD_CHOICES[0].label, "vm:warm"), (MOOD_CHOICES[1].label, "vm:playful")],
+        [(MOOD_CHOICES[2].label, "vm:ceremonial"), (MOOD_CHOICES[3].label, "vm:humor")],
+    ])
+
+
+def voice_step_keyboard(order: VideoOrder | None = None) -> dict:
+    if provider_generates_native_audio():
+        if order and is_custom_photo_avatar(order.avatar):
+            return _kb_veo_photo_voice()
+        return _kb_veo_character_mood()
+    return _kb_voice()
+
+
+def voice_step_prompt(order: VideoOrder | None = None) -> str:
+    if provider_generates_native_audio():
+        if order and is_custom_photo_avatar(order.avatar):
+            lines = [
+                "Каким голосом оживить фото? Нажмите кнопку — это задаст тембр и настроение речи:",
+            ]
+            for i, item in enumerate(PHOTO_CHOICES, 1):
+                lines.append(f"{i}. {item.label}")
+            return "\n".join(lines)
+        lines = [
+            "Как персонаж должен произнести поздравление? Голос персонажа сохранится, выберите подачу:",
+        ]
+        for i, item in enumerate(MOOD_CHOICES, 1):
+            lines.append(f"{i}. {item.label}")
+        return "\n".join(lines)
+    return _voice_menu()
+
+
+def format_price_rub(minor_units: int | None) -> str:
+    amount = max(int(minor_units or settings.order_price_minor_units), 0)
+    return f"{amount // 100} ₽"
+
+
+def _price_label(order: VideoOrder) -> str:
+    return format_price_rub(order.price_minor_units)
+
+
+def _kb_script_review(*, preview_available: bool, price_label: str) -> dict:
+    if preview_available:
+        rows = [
+            [("🎬 Сделать видеопробу (4 сек)", "scr:preview")],
+            [("✏️ Поправить текст", "scr:edit"), ("🔄 Другой вариант", "scr:regen")],
+        ]
+    else:
+        rows = [
+            [(f"💳 Оплатить полный ролик (16 сек) — {price_label}", "scr:pay")],
+            [("✏️ Поправить текст", "scr:edit"), ("🔄 Другой вариант", "scr:regen")],
+        ]
+    return _kb(rows)
+
+
+def _kb_after_preview(price_label: str) -> dict:
+    return _kb([
+        [(f"💳 Получить полный ролик (16 сек) — {price_label}", "adj:pay")],
+        [("✏️ Изменить текст", "adj:redo")],
+    ])
+
+
+def voice_selection_required() -> bool:
+    """True when the HeyGen/catalog voice picker should be shown (not Veo mood)."""
+    return not provider_generates_native_audio()
+
+
+def preview_available(user: User) -> bool:
+    used = int(user.free_preview_count or 0)
+    return used < max(int(settings.free_video_previews_per_user), 0)
+
+
+def _kb_for_state(
+    state: str,
+    *,
+    order: VideoOrder | None = None,
+    preview_available_flag: bool = True,
+    price_label: str | None = None,
+) -> dict | None:
+    label = price_label or format_price_rub(settings.order_price_minor_units)
     return {
         UserState.RECIPIENT.value: _kb_recipient(),
-        UserState.OCCASION.value:  _kb_occasion(),
-        UserState.STYLE.value:     _kb_style(),
-        UserState.AVATAR.value:    _kb_avatar(),
+        UserState.OCCASION.value: _kb_occasion(),
+        UserState.STYLE.value: _kb_style(),
+        UserState.AVATAR.value: _kb_avatar(),
         UserState.PHOTO_WAIT.value: None,
-        UserState.VOICE.value:     _kb_voice(),
-        UserState.ADJUST_TEXT.value: _kb_after_preview(),
+        UserState.VOICE.value: voice_step_keyboard(order),
+        UserState.SCRIPT_REVIEW.value: _kb_script_review(
+            preview_available=preview_available_flag,
+            price_label=label,
+        ),
+        UserState.ADJUST_TEXT.value: _kb_after_preview(label),
     }.get(state)
 
 
@@ -143,6 +241,11 @@ _WELCOME = (
 _STYLE_SAFEGUARD = (
     "⚠️ Жёсткий юмор может обидеть. Уверены, что это подойдёт человеку?\n"
     "Если да — напишите «да» или нажмите другую кнопку чтобы выбрать стиль помягче."
+)
+
+_SCRIPT_EDIT_PROMPT = (
+    "Напишите новый полный текст поздравления или короткие правки — "
+    "я обновлю сценарий. Видео пока не запускаю."
 )
 
 
@@ -210,14 +313,97 @@ def _resolve_voice(text: str) -> str | None:
     return None
 
 
-def _q(state: str) -> str:
+def _apply_default_voice(order: VideoOrder) -> None:
+    if order.voice:
+        return
+    for av in DEMO_AVATARS:
+        if av.id == order.avatar:
+            order.voice = av.default_voice_id
+            return
+
+
+def apply_veo_delivery(order: VideoOrder, profile) -> None:
+    order.voice = profile.id
+
+
+def _after_character_ready(order: VideoOrder) -> tuple[UserState, str]:
+    _apply_default_voice(order)
+    return UserState.VOICE, voice_step_prompt(order)
+
+
+def store_approved_script(order: VideoOrder, full_script: str) -> tuple[str, str]:
+    cleaned = (full_script or "").strip()
+    if has_forbidden_content(cleaned):
+        cleaned = apply_safe_constraints(cleaned)
+    hook, continuation = split_hook_and_continuation(cleaned)
+    order.description_final = cleaned
+    order.preview_text = hook
+    return hook, continuation
+
+
+def looks_like_full_script(text: str) -> bool:
+    words = (text or "").split()
+    return len(words) >= 15 and any(ch in (text or "") for ch in ".!?")
+
+
+def script_review_copy(order: VideoOrder, *, preview_available_flag: bool) -> str:
+    full = (order.description_final or "").strip()
+    hook, continuation = split_hook_and_continuation(full)
+    price = _price_label(order)
+    lines = [
+        "Готовый текст поздравления — пока бесплатно, видео ещё не генерирую:",
+        "",
+        full or "Текст готовится…",
+        "",
+        "Так он прозвучит в ролике:",
+        f"✅ Зачин на 4 сек: {hook or 'короткое приветствие'}",
+    ]
+    if continuation:
+        lines.append(f"🔒 Продолжение после оплаты: {continuation}")
+    lines.append("")
+    if preview_available_flag:
+        lines.append(
+            "Если текст нравится — сделаем короткую видеопробу персонажа (4 секунды): "
+            "внешность, мимика и голос. Полный ролик 16 секунд откроется после оплаты."
+        )
+    else:
+        lines.append(
+            "Бесплатная видеопроба уже использована — текст можно править сколько угодно. "
+            f"Полный ролик 16 секунд можно получить сразу после оплаты ({price})."
+        )
+    return "\n".join(lines)
+
+
+def preview_sales_copy(order: VideoOrder) -> str:
+    hook = (order.preview_text or "").strip()
+    full = (order.description_final or "").strip()
+    if hook and full.startswith(hook):
+        continuation = full[len(hook):].lstrip(" \t.,;:—–-").strip()
+    else:
+        derived_hook, continuation = split_hook_and_continuation(full)
+        hook = hook or derived_hook
+    price = _price_label(order)
+    return "\n".join([
+        "Это 4-секундная видеопроба персонажа — так вы видите внешность, мимику и голос.",
+        "",
+        "✅ В превью:",
+        hook or "короткое приветствие",
+        "",
+        "🔒 Откроется после оплаты:",
+        continuation or "продолжение поздравления на 16 секунд",
+        "",
+        f"Полный ролик — 16 секунд живого поздравления, без водяного знака. Стоимость {price}.",
+    ])
+
+
+def _q(state: str, order: VideoOrder | None = None) -> str:
     return {
         UserState.RECIPIENT.value:   "Кому адресовано поздравление?",
         UserState.OCCASION.value:    "По какому поводу поздравляем?",
         UserState.STYLE.value:       "Какой стиль поздравления выбираем?",
         UserState.AVATAR.value:      _avatar_menu(),
         UserState.PHOTO_WAIT.value:  _photo_prompt(),
-        UserState.VOICE.value:       _voice_menu(),
+        UserState.VOICE.value:       voice_step_prompt(order),
         UserState.DESCRIPTION.value: (
             "Отлично! Теперь опишите получателя 🖊\n\n"
             "Напишите:\n"
@@ -225,14 +411,106 @@ def _q(state: str) -> str:
             "2. 2–3 факта или короткие истории про него\n\n"
             "Можно в свободной форме — я разберу и вставлю в поздравление."
         ),
+        UserState.SCRIPT_REVIEW.value: (
+            "Проверьте полный текст. Можно поправить, попросить другой вариант "
+            "или сделать 4-секундную видеопробу."
+        ),
         UserState.ADJUST_TEXT.value: (
-            "Хотите что-то поправить в тексте?\n"
-            "Напишите правки или нажмите «Оплатить» для финального видео."
+            "Понравилась видеопроба? Можно оплатить полный ролик или поправить текст."
         ),
     }.get(state, "Продолжим оформление заказа.")
 
 
+def _resume_keyboard(state: str, user: User, order: VideoOrder) -> dict | None:
+    return _kb_for_state(
+        state,
+        order=order,
+        preview_available_flag=preview_available(user),
+        price_label=_price_label(order),
+    )
+
+
+# ── Video delivery ────────────────────────────────────────────────────────────
+
+async def deliver_generated_video(
+    chat_id: int,
+    job: JobResult | None,
+    *,
+    caption: str | None = None,
+    reply_markup: dict | None = None,
+) -> bool:
+    path = None
+    result_url = None
+    job_id = None
+    if job:
+        job_id = job.job_id
+        result_url = job.result_url
+        path = resolve_local_video_path(job.job_id, job.local_path)
+    logger.info(
+        "telegram_deliver_video",
+        extra={
+            "chat_id": chat_id,
+            "job_id": job_id,
+            "has_local_file": bool(path),
+            "result_url": (result_url or "")[:160],
+            "caption_len": len(caption or ""),
+        },
+    )
+    return await send_video(
+        chat_id,
+        video_path=path,
+        video_url=result_url,
+        caption=caption,
+        reply_markup=reply_markup,
+    )
+
+
 # ── Background auto-notify ────────────────────────────────────────────────────
+
+async def _handle_generation_ready(
+    chat_id: int,
+    order: VideoOrder,
+    job: JobResult,
+    user: User,
+    db: Session,
+    kind: str,
+) -> None:
+    if kind == "preview":
+        order.preview_status = "done"
+        order.preview_url = job.result_url
+        order.status = OrderStatus.PREVIEW_DONE.value
+        set_user_state(db, user.id, UserState.ADJUST_TEXT, order.id)
+        db.commit()
+        caption = "🎬 Видеопроба 4 сек — внешность, мимика и голос"
+        if len(caption) > TELEGRAM_VIDEO_CAPTION_LIMIT:
+            caption = caption[:TELEGRAM_VIDEO_CAPTION_LIMIT]
+        sent = await deliver_generated_video(chat_id, job, caption=caption)
+        if not sent:
+            logger.warning(
+                "preview_video_not_delivered",
+                extra={"order_id": order.id, "job_id": job.job_id},
+            )
+        await send_message(
+            chat_id,
+            preview_sales_copy(order),
+            reply_markup=_kb_after_preview(_price_label(order)),
+        )
+        return
+
+    order.full_status = "done"
+    order.full_url = job.result_url
+    order.status = OrderStatus.FULL_DONE.value
+    set_user_state(db, user.id, UserState.END, order.id)
+    db.commit()
+    sent = await deliver_generated_video(
+        chat_id,
+        job,
+        caption="🎉 Ваше видеопоздравление готово!",
+    )
+    if not sent:
+        logger.warning("full_video_not_delivered", extra={"order_id": order.id, "job_id": job.job_id})
+    await send_message(chat_id, "Хотите сделать ещё одно поздравление? Напишите /start")
+
 
 async def _notify_when_ready(chat_id: int, order_id: int, job_id: str, user_id: int, kind: str) -> None:
     """Poll generation job and proactively send result to user when ready."""
@@ -251,52 +529,25 @@ async def _notify_when_ready(chat_id: int, order_id: int, job_id: str, user_id: 
         db = SessionLocal()
         try:
             order = db.get(VideoOrder, order_id)
-            if not order:
+            user = db.get(User, user_id)
+            if not order or not user:
                 return
 
             if job.status == "done":
-                if kind == "preview":
-                    order.preview_status = "done"
-                    order.preview_url = job.result_url
-                    order.status = OrderStatus.PREVIEW_DONE.value
-                    set_user_state(db, user_id, UserState.ADJUST_TEXT, order_id)
-                    db.commit()
-
-                    # Show generated text prominently
-                    preview_text = order.preview_text or ""
-                    if preview_text:
-                        msg = (
-                            "✅ Превью готово!\n\n"
-                            "📝 Текст поздравления:\n\n"
-                            f"{preview_text}\n\n"
-                            "Нравится? Выберите действие:"
-                        )
-                    else:
-                        msg = "✅ Превью готово! Нравится?"
-                    await send_message(chat_id, msg, reply_markup=_kb_after_preview())
-
-                else:  # full
-                    order.full_status = "done"
-                    order.full_url = job.result_url
-                    order.status = OrderStatus.FULL_DONE.value
-                    set_user_state(db, user_id, UserState.END, order_id)
-                    db.commit()
-                    if job.result_url:
-                        await send_message(chat_id, f"🎉 Ваше видео готово!\n{job.result_url}")
-                    else:
-                        await send_message(chat_id, "🎉 Ваше видео готово!")
-                    await send_message(chat_id, "Хотите сделать ещё одно поздравление? Напишите /start")
+                await _handle_generation_ready(chat_id, order, job, user, db, kind)
                 return
 
             if job.status == "failed":
                 if kind == "preview":
+                    if user.free_preview_count and user.free_preview_count > 0:
+                        user.free_preview_count -= 1
                     order.preview_status = "failed"
                     order.status = OrderStatus.PREVIEW_FAILED.value
                     db.commit()
                     await send_message(
                         chat_id,
                         f"{PREVIEW_FAILED_USER_MESSAGE}\n"
-                        "Опишите получателя заново или напишите «повторить».",
+                        "Можно нажать «Сделать видеопробу» ещё раз или написать «повторить».",
                     )
                 else:
                     order.full_status = "failed"
@@ -327,12 +578,20 @@ def _start_notify_task(chat_id: int, order_id: int, job_id: str, user_id: int, k
         logger.warning("no_running_loop_for_notify_task", extra={"order_id": order_id})
 
 
-# ── Launch preview helper ─────────────────────────────────────────────────────
+# ── Launch helpers ────────────────────────────────────────────────────────────
+
+def _approved_full_script(order: VideoOrder) -> str:
+    approved = (order.description_final or "").strip()
+    if len(approved.split()) >= 12:
+        return approved
+    generated = ai_service.generate_script(order, is_preview=False)
+    store_approved_script(order, generated)
+    return (order.description_final or generated).strip()
+
 
 def _launch_full(order: VideoOrder, user_id: int, chat_id: int, db: Session) -> None:
     """Start paid full-video generation without creating a new charge."""
-    text_for_full = ai_service.generate_script(order, is_preview=False)
-    order.description_final = text_for_full
+    text_for_full = _approved_full_script(order)
     full_job = generation_service.start_job(
         order.id, text_for_full, kind="full",
         avatar_id=order.avatar, voice_id=order.voice,
@@ -345,22 +604,77 @@ def _launch_full(order: VideoOrder, user_id: int, chat_id: int, db: Session) -> 
     _start_notify_task(chat_id, order.id, full_job.job_id, user_id, "full")
 
 
-def _launch_preview(order: VideoOrder, user_id: int, chat_id: int, db: Session) -> None:
-    """Generate preview text, start job, schedule notify task."""
-    if order.preview_job_id:
-        return
-    text_for_preview = ai_service.generate_script(order, is_preview=True)
-    order.preview_text = text_for_preview
+def _launch_preview(order: VideoOrder, user: User, chat_id: int, db: Session) -> bool:
+    """Start the free 4s video teaser if the user still has quota."""
+    if not preview_available(user):
+        return False
+    if order.preview_job_id and order.preview_status in {"queued", "processing", "done"}:
+        return False
+    hook = (order.preview_text or "").strip()
+    if not hook:
+        store_approved_script(order, _approved_full_script(order))
+        hook = (order.preview_text or order.description_final or "").strip()
     preview_job = generation_service.start_job(
-        order.id, text_for_preview, kind="preview",
+        order.id, hook, kind="preview",
         avatar_id=order.avatar, voice_id=order.voice,
     )
     order.preview_job_id = preview_job.job_id
     order.preview_status = "queued"
+    order.preview_attempts = int(order.preview_attempts or 0) + 1
+    order.status = OrderStatus.PREVIEW_QUEUED.value
+    user.free_preview_count = int(user.free_preview_count or 0) + 1
     db.commit()
-    set_user_state(db, user_id, UserState.PREVIEW_WAIT, order.id)
+    set_user_state(db, user.id, UserState.PREVIEW_WAIT, order.id)
     db.commit()
-    _start_notify_task(chat_id, order.id, preview_job.job_id, user_id, "preview")
+    _start_notify_task(chat_id, order.id, preview_job.job_id, user.id, "preview")
+    return True
+
+
+async def present_full_script(
+    order: VideoOrder,
+    user: User,
+    chat_id: int,
+    db: Session,
+    *,
+    regenerate: bool = False,
+    extra_instruction: str = "",
+    replacement: str | None = None,
+) -> None:
+    if replacement is not None:
+        store_approved_script(order, replacement)
+    elif regenerate or extra_instruction or not (order.description_final or "").strip():
+        generated = ai_service.generate_script(
+            order,
+            is_preview=False,
+            extra_user_instruction=extra_instruction,
+        )
+        store_approved_script(order, generated)
+    else:
+        store_approved_script(order, order.description_final or "")
+    db.commit()
+    set_user_state(db, user.id, UserState.SCRIPT_REVIEW, order.id)
+    db.commit()
+    available = preview_available(user)
+    await send_message(
+        chat_id,
+        script_review_copy(order, preview_available_flag=available),
+        reply_markup=_kb_script_review(preview_available=available, price_label=_price_label(order)),
+    )
+
+
+async def _start_payment(order: VideoOrder, user_id: int, chat_id: int, db: Session) -> None:
+    order.status = OrderStatus.PAYMENT_WAIT.value
+    order.telegram_invoice_payload = f"order:{order.id}"
+    db.commit()
+    set_user_state(db, user_id, UserState.PAYMENT_WAIT, order.id)
+    db.commit()
+    await send_invoice(
+        chat_id=chat_id,
+        payload=order.telegram_invoice_payload,
+        title="Финальное видеопоздравление с AI-аватаром",
+        description="Полный ролик 16 секунд без водяного знака, с утверждённым текстом",
+        amount=order.price_minor_units,
+    )
 
 
 # ── State transitions ─────────────────────────────────────────────────────────
@@ -390,11 +704,24 @@ def _transition_text_input(order: VideoOrder, state_model: UserStateModel, text:
                 break
         if is_custom_photo_avatar(avatar_id):
             return UserState.PHOTO_WAIT, _photo_prompt()
-        return UserState.VOICE, _q(UserState.VOICE.value)
+        return _after_character_ready(order)
     if current == UserState.PHOTO_WAIT:
         return current, _photo_prompt()
     if current == UserState.VOICE:
         skip_words = {"дальше", "пропустить", "ok", "ок", "далее", "продолжить", "любой"}
+        if provider_generates_native_audio():
+            photo = is_custom_photo_avatar(order.avatar)
+            if text.strip().lower() in skip_words:
+                apply_veo_delivery(order, default_veo_delivery(photo=photo))
+                return UserState.DESCRIPTION, _q(UserState.DESCRIPTION.value)
+            profile = resolve_veo_delivery_from_text(text, photo=photo)
+            if not profile:
+                return current, (
+                    "Не распознал выбор. Нажмите кнопку или напишите номер:\n\n"
+                    + voice_step_prompt(order)
+                )
+            apply_veo_delivery(order, profile)
+            return UserState.DESCRIPTION, _q(UserState.DESCRIPTION.value)
         if text.strip().lower() in skip_words:
             return UserState.DESCRIPTION, _q(UserState.DESCRIPTION.value)
         voice_id = _resolve_voice(text)
@@ -409,15 +736,11 @@ def _transition_text_input(order: VideoOrder, state_model: UserStateModel, text:
     if current == UserState.DESCRIPTION:
         order.description_raw = text
         safe_text = apply_safe_constraints(text) if has_forbidden_content(text) else text
+        order.description_raw = safe_text
         order.description_final = safe_text
-        order.status = OrderStatus.PREVIEW_QUEUED.value
-        return UserState.PREVIEW_WAIT, (
-            "⏳ Генерирую поздравление с вашим аватаром — обычно 1–3 минуты.\n"
-            "Я напишу сам как только будет готово, ждать здесь не нужно 👌"
-        )
-    if current == UserState.ADJUST_TEXT:
-        order.description_final = text
-        return UserState.PAYMENT_CHOICE, "Текст обновлён. Напишите 'оплатить' для финального видео."
+        return UserState.SCRIPT_REVIEW, "Готовлю полный текст поздравления — без генерации видео."
+    if current in (UserState.SCRIPT_REVIEW, UserState.ADJUST_TEXT):
+        return current, text
     return current, "Сообщение принято."
 
 
@@ -433,7 +756,6 @@ async def _handle_callback(
     chat_id: int = cb["message"]["chat"]["id"]
     data: str = cb.get("data", "")
 
-    # Acknowledge immediately to remove loading indicator
     await answer_callback_query(cb_id)
 
     user = get_or_create_user(
@@ -452,7 +774,6 @@ async def _handle_callback(
         db.commit()
         db.refresh(state_model)
 
-    # "Type your own" — prompt for text input
     if data in _CB_ASK_TEXT:
         prompts = {
             "rec:custom": "Опишите кому адресовано поздравление (например: другу детства, тёте из Самары):",
@@ -461,7 +782,6 @@ async def _handle_callback(
         await send_message(chat_id, prompts.get(data, "Введите свой вариант:"))
         return
 
-    # Avatar selection by index
     if data.startswith("av:"):
         try:
             idx = int(data[3:])
@@ -477,19 +797,40 @@ async def _handle_callback(
                 db.commit()
                 await send_message(chat_id, f"Выбрано: {av.name}\n\n" + _photo_prompt())
             else:
-                set_user_state(db, user.id, UserState.VOICE, order.id)
+                next_state, reply = _after_character_ready(order)
+                set_user_state(db, user.id, next_state, order.id)
                 db.commit()
-                await send_message(
-                    chat_id,
-                    f"Аватар выбран: {av.name}\n\n" + _q(UserState.VOICE.value),
-                    reply_markup=_kb_voice(),
-                )
+                prefix = f"Аватар выбран: {av.name}\n\n"
+                kb = _kb_for_state(next_state.value, order=order)
+                await send_message(chat_id, prefix + reply, reply_markup=kb)
         return
 
-    # Voice selection by index or skip
+    if data.startswith("vv:") or data.startswith("vm:"):
+        profile = resolve_veo_delivery(data) or resolve_veo_delivery_from_text(
+            data, photo=is_custom_photo_avatar(order.avatar)
+        )
+        if not profile:
+            await send_message(chat_id, voice_step_prompt(order), reply_markup=voice_step_keyboard(order))
+            return
+        apply_veo_delivery(order, profile)
+        db.commit()
+        set_user_state(db, user.id, UserState.DESCRIPTION, order.id)
+        db.commit()
+        await send_message(
+            chat_id,
+            f"Подача выбрана: {profile.label}\n\n" + _q(UserState.DESCRIPTION.value),
+        )
+        return
+
     if data.startswith("vo:"):
         val = data[3:]
         if val == "skip":
+            if provider_generates_native_audio():
+                apply_veo_delivery(
+                    order,
+                    default_veo_delivery(photo=is_custom_photo_avatar(order.avatar)),
+                )
+                db.commit()
             set_user_state(db, user.id, UserState.DESCRIPTION, order.id)
             db.commit()
             await send_message(chat_id, _q(UserState.DESCRIPTION.value))
@@ -511,49 +852,80 @@ async def _handle_callback(
                 )
         return
 
-    # After-preview actions
-    if data == "adj:pay":
-        order.status = OrderStatus.PAYMENT_WAIT.value
-        order.telegram_invoice_payload = f"order:{order.id}"
+    if data == "scr:preview":
+        if order.preview_status in {"queued", "processing"}:
+            await send_message(chat_id, "⏳ Видеопроба уже готовится. Пришлю ролик сам, как будет готово.")
+            return
+        if not preview_available(user):
+            await send_message(
+                chat_id,
+                "Бесплатная видеопроба уже использована. Текст можно править дальше — "
+                f"полный ролик 16 секунд откроется после оплаты ({_price_label(order)}).",
+                reply_markup=_kb_script_review(
+                    preview_available=False,
+                    price_label=_price_label(order),
+                ),
+            )
+            return
+        started = _launch_preview(order, user, chat_id, db)
+        if started:
+            await send_message(
+                chat_id,
+                "⏳ Делаю 4-секундную видеопробу персонажа — обычно 1–3 минуты.\n"
+                "Я пришлю ролик сам, ждать здесь не нужно 👌",
+            )
+        else:
+            await send_message(chat_id, "Видеопроба уже готовится или готова выше ☝️")
+        return
+
+    if data == "scr:edit":
+        set_user_state(db, user.id, UserState.SCRIPT_REVIEW, order.id)
         db.commit()
-        set_user_state(db, user.id, UserState.PAYMENT_WAIT, order.id)
-        db.commit()
-        await send_invoice(
-            chat_id=chat_id,
-            payload=order.telegram_invoice_payload,
-            title="Финальное видеопоздравление с AI-аватаром",
-            description="Персонализированный ролик без водяного знака",
-            amount=order.price_minor_units,
-        )
+        await send_message(chat_id, _SCRIPT_EDIT_PROMPT)
+        return
+
+    if data == "scr:regen":
+        await present_full_script(order, user, chat_id, db, regenerate=True)
+        return
+
+    if data in {"scr:pay", "adj:pay"}:
+        await _start_payment(order, user.id, chat_id, db)
         return
 
     if data == "adj:redo":
-        # Reset preview so a new one can be generated
-        order.preview_job_id = None
-        order.preview_text = None
-        order.preview_status = None
+        set_user_state(db, user.id, UserState.SCRIPT_REVIEW, order.id)
         db.commit()
-        set_user_state(db, user.id, UserState.DESCRIPTION, order.id)
-        db.commit()
-        await send_message(chat_id, "Опишите получателя заново — я подготовлю новый вариант текста:")
+        note = ""
+        if not preview_available(user):
+            note = (
+                "\n\nБесплатная видеопроба уже использована — после правок можно сразу "
+                f"оплатить полный ролик ({_price_label(order)})."
+            )
+        await send_message(
+            chat_id,
+            _SCRIPT_EDIT_PROMPT + note,
+            reply_markup=_kb_script_review(
+                preview_available=preview_available(user),
+                price_label=_price_label(order),
+            ),
+        )
         return
 
-    # Standard text-mapped buttons (recipient, occasion, style)
     if data in _CB_TEXT_MAP:
         mapped_text = _CB_TEXT_MAP[data]
         next_state, reply = _transition_text_input(order, state_model, mapped_text)
         step_entries.labels(step=next_state.value).inc()
 
-        if next_state == UserState.PREVIEW_WAIT and not order.preview_job_id:
+        if next_state == UserState.SCRIPT_REVIEW:
             db.commit()
             await send_message(chat_id, reply)
-            _launch_preview(order, user.id, chat_id, db)
+            await present_full_script(order, user, chat_id, db, regenerate=True)
             return
 
         db.commit()
         set_user_state(db, user.id, next_state, order.id)
         db.commit()
-        kb = _kb_for_state(next_state.value)
+        kb = _resume_keyboard(next_state.value, user, order)
         await send_message(chat_id, reply, reply_markup=kb)
 
 
@@ -572,7 +944,6 @@ async def telegram_webhook(
         await answer_pre_checkout_query(update["pre_checkout_query"]["id"], ok=True)
         return {"ok": True}
 
-    # ── Inline button callback ─────────────────────────────────────────────────
     if update.get("callback_query"):
         await _handle_callback(update["callback_query"], db)
         return {"ok": True}
@@ -603,7 +974,6 @@ async def telegram_webhook(
         db.commit()
         db.refresh(state_model)
 
-    # ── Payment callback ──────────────────────────────────────────────────────
     if message.get("successful_payment"):
         sp = message["successful_payment"]
         idempotency_key = sp.get("telegram_payment_charge_id") or str(uuid4())
@@ -620,8 +990,8 @@ async def telegram_webhook(
         db.commit()
         await send_message(
             chat_id,
-            "✅ Оплата подтверждена! Запускаю финальную генерацию — 1–5 минут.\n"
-            "Пришлю ссылку как только будет готово 🎬"
+            "✅ Оплата подтверждена! Запускаю полный ролик 16 секунд — обычно 1–5 минут.\n"
+            "Пришлю видео, как только будет готово 🎬",
         )
         _launch_full(order, user.id, chat_id, db)
         return {"ok": True}
@@ -646,12 +1016,14 @@ async def telegram_webhook(
                 return {"ok": True}
             order.photo_path = str(dest)
             db.commit()
-            set_user_state(db, user.id, UserState.VOICE, order.id)
+            next_state, reply = _after_character_ready(order)
+            set_user_state(db, user.id, next_state, order.id)
             db.commit()
+            prefix = "Фото получено!\n\n"
             await send_message(
                 chat_id,
-                "Фото получено! Теперь выберите голос.\n\n" + _q(UserState.VOICE.value),
-                reply_markup=_kb_voice(),
+                prefix + reply,
+                reply_markup=_kb_for_state(next_state.value, order=order),
             )
             return {"ok": True}
         if not text:
@@ -669,19 +1041,28 @@ async def telegram_webhook(
             order.preview_job_id = None
             order.preview_status = None
             db.commit()
-            await send_message(chat_id, "⏳ Запускаю превью ещё раз.")
-            _launch_preview(order, user.id, chat_id, db)
+            if preview_available(user):
+                await send_message(chat_id, "⏳ Запускаю видеопробу ещё раз.")
+                _launch_preview(order, user, chat_id, db)
+            else:
+                await send_message(
+                    chat_id,
+                    "Бесплатная видеопроба уже использована. Можно оплатить полный ролик.",
+                    reply_markup=_kb_script_review(
+                        preview_available=False,
+                        price_label=_price_label(order),
+                    ),
+                )
             return {"ok": True}
 
-    # ── /start ────────────────────────────────────────────────────────────────
     if low == "/start":
         if current_state not in (UserState.START, UserState.END, UserState.RECIPIENT):
             await send_message(
                 chat_id,
                 "У вас уже есть незавершённый заказ.\n\n"
                 "Напишите «заново» чтобы начать с нуля, или продолжите — "
-                f"текущий шаг:\n{_q(current_state.value)}",
-                reply_markup=_kb_for_state(current_state.value),
+                f"текущий шаг:\n{_q(current_state.value, order)}",
+                reply_markup=_resume_keyboard(current_state.value, user, order),
             )
             return {"ok": True}
         step_entries.labels(step=UserState.RECIPIENT.value).inc()
@@ -690,7 +1071,6 @@ async def telegram_webhook(
         await send_message(chat_id, _WELCOME, reply_markup=_kb_recipient())
         return {"ok": True}
 
-    # ── 'заново' ──────────────────────────────────────────────────────────────
     if low in ("заново", "начать заново", "restart"):
         new_order = get_active_or_create_order(db, user.id, chat_id, force_new=True)
         new_order.telegram_chat_id = chat_id
@@ -699,23 +1079,18 @@ async def telegram_webhook(
         await send_message(chat_id, _WELCOME, reply_markup=_kb_recipient())
         return {"ok": True}
 
-    # ── 'оплатить' ───────────────────────────────────────────────────────────
     if low == "оплатить":
         step_entries.labels(step=UserState.PAYMENT_WAIT.value).inc()
-        order.status = OrderStatus.PAYMENT_WAIT.value
-        order.telegram_invoice_payload = f"order:{order.id}"
-        db.commit()
-        set_user_state(db, user.id, UserState.PAYMENT_WAIT, order.id)
-        await send_invoice(
-            chat_id=chat_id,
-            payload=order.telegram_invoice_payload,
-            title="Финальное видеопоздравление с AI-аватаром",
-            description="Персонализированный ролик без водяного знака",
-            amount=order.price_minor_units,
-        )
+        await _start_payment(order, user.id, chat_id, db)
         return {"ok": True}
 
-    # ── PREVIEW_WAIT: user messaged while waiting ────────────────────────────
+    if current_state in (UserState.SCRIPT_REVIEW, UserState.ADJUST_TEXT) and text:
+        if looks_like_full_script(text):
+            await present_full_script(order, user, chat_id, db, replacement=text)
+        else:
+            await present_full_script(order, user, chat_id, db, extra_instruction=text, regenerate=True)
+        return {"ok": True}
+
     if current_state == UserState.PREVIEW_WAIT:
         if order.preview_job_id:
             job = generation_service.get_job(order.preview_job_id)
@@ -723,42 +1098,28 @@ async def telegram_webhook(
                 if order.preview_status == "done":
                     await send_message(chat_id, "Превью уже отправлено выше ☝️")
                     return {"ok": True}
-                order.preview_url = job.result_url
-                order.preview_status = "done"
-                order.status = OrderStatus.PREVIEW_DONE.value
-                set_user_state(db, user.id, UserState.ADJUST_TEXT, order.id)
-                db.commit()
-                preview_text = order.preview_text or ""
-                if preview_text:
-                    msg = (
-                        "✅ Превью готово!\n\n"
-                        "📝 Текст поздравления:\n\n"
-                        f"{preview_text}\n\n"
-                        "Нравится? Выберите действие:"
-                    )
-                else:
-                    msg = "✅ Превью готово! Нравится?"
-                await send_message(chat_id, msg, reply_markup=_kb_after_preview())
+                await _handle_generation_ready(chat_id, order, job, user, db, "preview")
                 return {"ok": True}
             if job and job.status == "failed":
+                if user.free_preview_count and user.free_preview_count > 0:
+                    user.free_preview_count -= 1
                 order.preview_status = "failed"
                 order.status = OrderStatus.PREVIEW_FAILED.value
                 db.commit()
                 await send_message(
                     chat_id,
-                    f"{PREVIEW_FAILED_USER_MESSAGE}\nОпишите получателя заново или напишите «повторить».",
+                    f"{PREVIEW_FAILED_USER_MESSAGE}\nМожно написать «повторить» или поправить текст.",
                 )
-                set_user_state(db, user.id, UserState.DESCRIPTION, order.id)
+                set_user_state(db, user.id, UserState.SCRIPT_REVIEW, order.id)
                 db.commit()
                 return {"ok": True}
-        await send_message(chat_id, "⏳ Ещё генерируется, обычно 1–3 минуты. Напишу сам как только готово!")
+        await send_message(chat_id, "⏳ Ещё генерируется, обычно 1–3 минуты. Пришлю видео сам, как будет готово!")
         return {"ok": True}
 
-    # ── FULL_WAIT: user messaged while waiting ────────────────────────────────
     if current_state == UserState.FULL_WAIT and order.full_job_id:
         job = generation_service.get_job(order.full_job_id)
         if not job or job.status in ("queued", "processing"):
-            await send_message(chat_id, "⏳ Финальное видео ещё рендерится — скоро пришлю ссылку!")
+            await send_message(chat_id, "⏳ Финальное видео ещё рендерится — скоро пришлю ролик!")
             return {"ok": True}
         if job.status == "failed":
             order.full_status = "failed"
@@ -769,33 +1130,23 @@ async def telegram_webhook(
                 f"{FULL_FAILED_USER_MESSAGE}\nНапишите «повторить», когда будете готовы.",
             )
             return {"ok": True}
-        order.full_status = "done"
-        order.full_url = job.result_url
-        order.status = OrderStatus.FULL_DONE.value
-        set_user_state(db, user.id, UserState.END, order.id)
-        db.commit()
-        if job.result_url:
-            await send_message(chat_id, f"🎉 Ваше видео готово!\n{job.result_url}")
-        else:
-            await send_message(chat_id, "🎉 Видео готово!")
-        await send_message(chat_id, "Хотите ещё одно? Напишите /start")
+        await _handle_generation_ready(chat_id, order, job, user, db, "full")
         return {"ok": True}
 
-    # ── Regular state machine ─────────────────────────────────────────────────
     next_state, reply = _transition_text_input(order, state_model, text)
     step_entries.labels(step=next_state.value).inc()
     if next_state == current_state:
         step_drops.labels(step=current_state.value).inc()
 
-    if next_state == UserState.PREVIEW_WAIT and not order.preview_job_id:
+    if next_state == UserState.SCRIPT_REVIEW and current_state == UserState.DESCRIPTION:
         db.commit()
         await send_message(chat_id, reply)
-        _launch_preview(order, user.id, chat_id, db)
+        await present_full_script(order, user, chat_id, db, regenerate=True)
         return {"ok": True}
 
     db.commit()
     set_user_state(db, user.id, next_state, order.id)
     logger.info("state_transition", extra={"order_id": order.id})
-    kb = _kb_for_state(next_state.value)
+    kb = _resume_keyboard(next_state.value, user, order)
     await send_message(chat_id, reply, reply_markup=kb)
     return {"ok": True}

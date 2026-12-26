@@ -10,6 +10,7 @@ class UserState(str, Enum):
     PHOTO_WAIT = "photo_wait"
     VOICE = "voice"
     DESCRIPTION = "description"
+    SCRIPT_REVIEW = "script_review"
     PREVIEW_REQUESTED = "preview_requested"
     PREVIEW_WAIT = "preview_wait"
     PREVIEW_SHOW = "preview_show"

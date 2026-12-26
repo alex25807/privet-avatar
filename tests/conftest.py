@@ -18,6 +18,8 @@ TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engin
 def reset_db(tmp_path):
     SessionLocal.configure(bind=engine)
     settings.telegram_webhook_secret = "replace_me"
+    settings.telegram_bot_token = "replace_me"
+    settings.telegram_stub_mode = False
     settings.video_provider = "mock"
     settings.ai_provider = "mock"
     settings.ai_api_key = ""
@@ -38,6 +40,7 @@ def reset_db(tmp_path):
     settings.video_output_resolution = "720p"
     settings.video_generate_audio = True
     settings.order_price_minor_units = 49000
+    settings.free_video_previews_per_user = 1
     settings.video_storage_dir = str(tmp_path / "videos")
     settings.generation_fail_keyword = "__fail__"
     settings.generation_retry_attempts = 2

@@ -187,10 +187,12 @@ def test_persisting_provider_stores_local_file_and_serves_it(client, db_session)
     assert result is not None
     assert result.status == "done"
     assert result.result_url and result.result_url.endswith(f"/api/videos/{job.job_id}")
+    assert result.local_path
     db_session.expire_all()
     row = db_session.get(GenerationJob, job.job_id)
     assert row is not None
     assert row.local_path
+    assert result.local_path == row.local_path
     response = client.get(f"/api/videos/{job.job_id}")
     assert response.status_code == 200
     assert response.content == b"fake-mp4-bytes"

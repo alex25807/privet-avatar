@@ -8,7 +8,7 @@ import pytest
 
 from app.config import settings
 from app.models import VideoOrder
-from app.services.ai import AiService, _quality_issues, _word_count
+from app.services.ai import AiService, script_context_for_order, _quality_issues, _word_count
 from app.services.demo_catalog import (
     ALINA_AVATAR_ID,
     CUSTOM_PHOTO_AVATAR_ID,
@@ -18,7 +18,7 @@ from app.services.demo_catalog import (
     character_avatars,
 )
 from app.services.generation import GenerationService
-from app.services.speech_split import split_spoken_segments
+from app.services.speech_split import split_hook_and_continuation, split_spoken_segments
 from app.services.veo_prompt import (
     DEFAULT_AVATAR_LOOK,
     VEO_ALLOWED_CLIP_DURATIONS,
@@ -168,6 +168,15 @@ def test_avatar_prompt_builder_is_consistent_across_catalog_and_default():
     assert speech in photo_prompt
     assert "conversational Russian" in photo_prompt
 
+    playful = build_veo_speech_prompt(speech, DED_MOROZ_AVATAR_ID, voice_id="veo_mood_playful")
+    assert "upbeat energetic intonation" in playful
+    assert "deep warm grandfatherly Russian voice" in playful
+    male_photo = build_veo_speech_prompt(
+        speech, CUSTOM_PHOTO_AVATAR_ID, voice_id="veo_photo_male_warm"
+    )
+    assert "male Russian voice" in male_photo
+    assert "warm heartfelt intonation" in male_photo
+
 
 def test_split_russian_greeting_into_two_balanced_segments():
     text = _greeting_full()
@@ -180,6 +189,15 @@ def test_split_russian_greeting_into_two_balanced_segments():
     counts = [_word_count(s) for s in segments]
     assert abs(counts[0] - counts[1]) <= 4
     assert split_spoken_segments(text, 1) == [text]
+
+
+def test_split_hook_and_continuation_keeps_opening_phrase():
+    text = _greeting_full()
+    hook, continuation = split_hook_and_continuation(text)
+    assert hook.startswith("Привет, Анна")
+    assert "любишь" in continuation
+    assert hook not in continuation
+    assert _word_count(hook) <= 10
 
 
 def test_fallback_greeting_lengths_fit_preview_and_full():
@@ -205,6 +223,38 @@ def test_fallback_greeting_lengths_fit_preview_and_full():
     assert not any("короткий" in i or "длинный" in i for i in full_issues)
 
 
+def test_script_context_uses_veo_delivery_mood_and_gender():
+    warm_photo = VideoOrder(
+        user_id=1,
+        correlation_id="c-voice",
+        style="официальное",
+        avatar=CUSTOM_PHOTO_AVATAR_ID,
+        voice="veo_photo_male_warm",
+        description_raw="Петя любит роботов",
+    )
+    ctx = script_context_for_order(warm_photo)
+    assert ctx["style"] == "warm"
+    assert ctx["narrator_gender"] == "male"
+    assert ctx["delivery_mood"] == "warm"
+    assert "male" in ctx["delivery_voice"]
+
+    playful = VideoOrder(
+        user_id=1,
+        correlation_id="c-mood",
+        style="тёплое и душевное",
+        avatar=DED_MOROZ_AVATAR_ID,
+        voice="veo_mood_playful",
+        description_raw="Петя любит роботов",
+        occasion="день рождения",
+        recipient="ребёнку",
+    )
+    ctx2 = script_context_for_order(playful)
+    assert ctx2["style"] == "fun"
+    assert ctx2["delivery_mood"] == "playful"
+    fallback = AiService()._generate_fallback(playful, is_preview=False, narrator_gender="male")
+    assert "смеяться" in fallback or "энергии" in fallback or "лучше" in fallback
+
+
 def test_proxyapi_catalog_avatars_are_listed(monkeypatch):
     settings.video_provider = "proxyapi"
     video_assets_service.invalidate_cache()
@@ -225,7 +275,13 @@ def test_4s_preview_and_stitched_2x8s_full_with_mocked_proxyapi(db_session, tmp_
     _, order = _seed_order(db_session, telegram_user_id=920)
     avatar_id = ALINA_AVATAR_ID
 
-    preview = service.start_job(order.id, "Привет, Анна! Поздравляю тебя!", kind="preview", avatar_id=avatar_id)
+    preview = service.start_job(
+        order.id,
+        "Привет, Анна! Поздравляю тебя!",
+        kind="preview",
+        avatar_id=avatar_id,
+        voice_id="veo_mood_ceremonial",
+    )
     preview_result = _wait_job(service, preview.job_id, timeout=8.0)
     assert preview_result is not None
     assert preview_result.status == "done"
@@ -235,6 +291,8 @@ def test_4s_preview_and_stitched_2x8s_full_with_mocked_proxyapi(db_session, tmp_
     assert preview_req.duration_seconds == 4
     assert "Привет, Анна! Поздравляю тебя!" in preview_req.text
     assert resolve_avatar_look(avatar_id).visual in preview_req.text
+    assert "solemn ceremonial intonation" in preview_req.text
+    assert preview_req.voice_id == "veo_mood_ceremonial"
 
     full_text = _greeting_full()
     full = service.start_job(order.id, full_text, kind="full", avatar_id=avatar_id)

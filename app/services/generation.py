@@ -30,6 +30,7 @@ class JobResult:
     kind: str
     status: str
     result_url: str | None = None
+    local_path: str | None = None
     error: str | None = None
     avatar_id: str | None = None
     voice_id: str | None = None
@@ -48,6 +49,7 @@ def _to_result(row: GenerationJob) -> JobResult:
         kind=row.kind,
         status=row.status,
         result_url=row.result_url,
+        local_path=row.local_path,
         error=row.error,
         avatar_id=row.avatar_id,
         voice_id=row.voice_id,

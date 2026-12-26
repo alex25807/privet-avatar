@@ -105,6 +105,30 @@ def _balance_groups(units: list[str], count: int) -> list[str]:
     return [" ".join(units[start:stop]).strip() for start, stop in cuts]
 
 
+def split_hook_and_continuation(text: str, max_hook_words: int = 10) -> tuple[str, str]:
+    """Split a 16s greeting into a ~4s opening hook and the paid continuation."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return "", ""
+    sentences = _split_sentences(cleaned)
+    hook = sentences[0] if sentences else cleaned
+    if _word_count(hook) > max_hook_words:
+        clauses = _split_clauses(hook)
+        hook = clauses[0]
+    if _word_count(hook) > max_hook_words:
+        words = hook.split()[:max_hook_words]
+        hook = " ".join(words).rstrip(".,;:—–-")
+    hook = hook.strip()
+    if cleaned.startswith(hook):
+        rest = cleaned[len(hook) :].lstrip(" \t.,;:—–-").strip()
+        return hook, rest
+    remaining = " ".join(sentences[1:]).strip() if len(sentences) > 1 else ""
+    if remaining:
+        return hook, remaining
+    all_words = cleaned.split()
+    return hook, " ".join(all_words[len(hook.split()) :]).strip()
+
+
 def split_spoken_segments(text: str, count: int) -> list[str]:
     """Split greeting text into `count` spoken segments at sentence/clause boundaries."""
     cleaned = (text or "").strip()

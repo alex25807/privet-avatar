@@ -69,6 +69,8 @@ class Settings(BaseSettings):
     heygen_free_tier_mode: bool = True
     preview_video_enabled: bool = True
     max_preview_renders_per_order: int = 1
+    # Telegram: one free 4s video teaser per telegram user (text scripts stay free).
+    free_video_previews_per_user: int = 1
     free_tier_avatar_limit: int = 2
     free_tier_voice_limit: int = 3
 

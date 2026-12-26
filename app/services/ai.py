@@ -158,7 +158,12 @@ def _resolve_narrator_gender(voice_id: str, avatar_id: str) -> str:
 
 
 class AiService:
-    def generate_script(self, order: VideoOrder, is_preview: bool) -> str:
+    def generate_script(
+        self,
+        order: VideoOrder,
+        is_preview: bool,
+        extra_user_instruction: str = "",
+    ) -> str:
         preferred_name = _extract_preferred_name(order.description_raw or "")
         narrator_gender = _resolve_narrator_gender(order.voice or "", order.avatar or "")
         if settings.ai_provider == "openai" and settings.ai_api_key:
@@ -167,6 +172,7 @@ class AiService:
                     order, is_preview,
                     preferred_name=preferred_name,
                     narrator_gender=narrator_gender,
+                    extra_user_instruction=extra_user_instruction,
                 )
                 text = _apply_quality_fixes(text)
                 if has_forbidden_content(text):
@@ -285,7 +291,11 @@ class AiService:
         user_prompt = (
             PREVIEW_PROMPT_TEMPLATE
             if is_preview
-            else "Сделай полную версию поздравления: 25–38 слов, 2–3 ясных предложения, около 16 секунд устной русской речи."
+            else (
+                "Сделай полную версию поздравления: 25–38 слов, 2–3 ясных предложения, "
+                "около 16 секунд устной русской речи. Первая фраза — короткий хук на 6–10 слов "
+                "(~4 секунды), который можно показать отдельно как видеопревью."
+            )
         )
         if extra_user_instruction:
             user_prompt = f"{user_prompt}\n\n{extra_user_instruction}"

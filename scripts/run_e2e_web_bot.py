@@ -26,8 +26,11 @@ def main() -> int:
 
     app.dependency_overrides[get_db] = override_get_db
 
-    async def fake_send_message(chat_id: int, text: str):
+    async def fake_send_message(chat_id: int, text: str, **kwargs):
         return None
+
+    async def fake_send_video(chat_id: int, **kwargs):
+        return True
 
     async def fake_send_invoice(chat_id: int, payload: str, title: str, description: str, amount: int):
         return None
@@ -39,6 +42,7 @@ def main() -> int:
     import app.api.telegram as tg_api
 
     tg_api.send_message = fake_send_message
+    tg_api.send_video = fake_send_video
     tg_api.send_invoice = fake_send_invoice
     tg_api.answer_pre_checkout_query = fake_answer_pre_checkout_query
 
@@ -91,7 +95,7 @@ def main() -> int:
     headers = {"X-Telegram-Bot-Api-Secret-Token": settings.telegram_webhook_secret}
     client.post("/telegram/webhook", json=start_payload, headers=headers)
 
-    for txt in ["Друг", "ДР", "С юмором", "avatar_fun_cartoon", "Текст поздравления для Сергея"]:
+    for txt in ["Друг", "ДР", "С юмором", "1", "дальше", "Сергей, 7 лет, любит роботов и лего"]:
         payload = {
             "message": {
                 "chat": {"id": 1001},
@@ -105,7 +109,12 @@ def main() -> int:
     try:
         user = db.execute(select(User).where(User.telegram_user_id == 500)).scalar_one()
         state = db.execute(select(UserStateModel).where(UserStateModel.user_id == user.id)).scalar_one()
-        if state.state not in {UserState.PREVIEW_WAIT.value, UserState.PREVIEW_SHOW.value, UserState.ADJUST_TEXT.value}:
+        if state.state not in {
+            UserState.SCRIPT_REVIEW.value,
+            UserState.PREVIEW_WAIT.value,
+            UserState.PREVIEW_SHOW.value,
+            UserState.ADJUST_TEXT.value,
+        }:
             print(f"E2E BOT FAILED: unexpected state={state.state}")
             return 3
     finally:

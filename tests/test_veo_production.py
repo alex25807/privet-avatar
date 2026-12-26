@@ -18,7 +18,7 @@ from app.services.demo_catalog import (
     character_avatars,
 )
 from app.services.generation import GenerationService
-from app.services.speech_split import split_spoken_segments
+from app.services.speech_split import split_hook_and_continuation, split_spoken_segments
 from app.services.veo_prompt import (
     DEFAULT_AVATAR_LOOK,
     VEO_ALLOWED_CLIP_DURATIONS,
@@ -180,6 +180,15 @@ def test_split_russian_greeting_into_two_balanced_segments():
     counts = [_word_count(s) for s in segments]
     assert abs(counts[0] - counts[1]) <= 4
     assert split_spoken_segments(text, 1) == [text]
+
+
+def test_split_hook_and_continuation_keeps_opening_phrase():
+    text = _greeting_full()
+    hook, continuation = split_hook_and_continuation(text)
+    assert hook.startswith("Привет, Анна")
+    assert "любишь" in continuation
+    assert hook not in continuation
+    assert _word_count(hook) <= 10
 
 
 def test_fallback_greeting_lengths_fit_preview_and_full():

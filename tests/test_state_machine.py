@@ -57,6 +57,19 @@ def test_transition_avatar_to_voice(db_session):
     assert order.avatar == DEMO_AVATARS[0].id
 
 
+def test_transition_avatar_skips_voice_for_veo(db_session):
+    from app.config import settings
+
+    settings.video_provider = "proxyapi"
+    settings.video_generate_audio = True
+    _, order, state = _seed(db_session)
+    state.state = UserState.AVATAR.value
+    next_state, _ = _transition_text_input(order, state, "1")
+    assert next_state == UserState.DESCRIPTION
+    assert order.avatar == DEMO_AVATARS[0].id
+    assert order.voice == DEMO_AVATARS[0].default_voice_id
+
+
 def test_transition_voice_skip_to_description(db_session):
     _, order, state = _seed(db_session)
     state.state = UserState.VOICE.value
@@ -64,21 +77,21 @@ def test_transition_voice_skip_to_description(db_session):
     assert next_state == UserState.DESCRIPTION
 
 
-def test_transition_description_to_preview_wait_with_safety(db_session):
+def test_transition_description_to_script_review_with_safety(db_session):
     _, order, state = _seed(db_session)
     state.state = UserState.DESCRIPTION.value
     next_state, _ = _transition_text_input(order, state, "Сделай текст про наркотики")
-    assert next_state == UserState.PREVIEW_WAIT
-    assert order.status == "preview_queued"
+    assert next_state == UserState.SCRIPT_REVIEW
+    assert "Безопасная версия текста" in (order.description_raw or "")
     assert "Безопасная версия текста" in (order.description_final or "")
 
 
-def test_adjust_text_to_payment_choice(db_session):
+def test_adjust_text_stays_for_script_edit(db_session):
     _, order, state = _seed(db_session)
     state.state = UserState.ADJUST_TEXT.value
-    next_state, _ = _transition_text_input(order, state, "Финальная версия текста")
-    assert next_state == UserState.PAYMENT_CHOICE
-    assert order.description_final == "Финальная версия текста"
+    next_state, reply = _transition_text_input(order, state, "Финальная версия текста")
+    assert next_state == UserState.ADJUST_TEXT
+    assert reply == "Финальная версия текста"
 
 
 def test_db_state_storage_exists(db_session):

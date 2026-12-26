@@ -1,10 +1,14 @@
+import json
 import logging
+from pathlib import Path
 
 import httpx
 
 from app.config import settings
 
 logger = logging.getLogger(__name__)
+
+TELEGRAM_VIDEO_CAPTION_LIMIT = 1024
 
 
 def _api_url(method: str) -> str:
@@ -51,6 +55,164 @@ async def answer_callback_query(callback_query_id: str, text: str | None = None)
                 "telegram_answer_callback_failed",
                 extra={"status_code": response.status_code},
             )
+
+
+def _public_https_video_url(url: str | None) -> str | None:
+    """Telegram can fetch remote files only from a public https URL."""
+    if not url:
+        return None
+    candidate = url.strip()
+    lower = candidate.lower()
+    if not lower.startswith("https://"):
+        return None
+    if "localhost" in lower or "127.0.0.1" in lower or "0.0.0.0" in lower:
+        return None
+    if "/api/videos/" in lower and "localhost" in lower:
+        return None
+    return candidate
+
+
+async def _post_send_video_multipart(
+    chat_id: int,
+    path: Path,
+    caption: str | None,
+    reply_markup: dict | None,
+) -> bool:
+    data: dict[str, str] = {"chat_id": str(chat_id), "supports_streaming": "true"}
+    if caption:
+        data["caption"] = caption[:TELEGRAM_VIDEO_CAPTION_LIMIT]
+    if reply_markup:
+        data["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            with path.open("rb") as handle:
+                files = {"video": (path.name, handle, "video/mp4")}
+                response = await client.post(_api_url("sendVideo"), data=data, files=files)
+        if response.status_code >= 400:
+            logger.warning(
+                "telegram_send_video_failed",
+                extra={
+                    "status_code": response.status_code,
+                    "body": response.text[:300],
+                    "mode": "multipart",
+                    "path": str(path),
+                },
+            )
+            return False
+        logger.info(
+            "telegram_send_video_ok",
+            extra={"chat_id": chat_id, "mode": "multipart", "path": str(path)},
+        )
+        return True
+    except Exception:
+        logger.exception("telegram_send_video_multipart_error", extra={"path": str(path), "chat_id": chat_id})
+        return False
+
+
+async def _post_send_video_url(
+    chat_id: int,
+    video_url: str,
+    caption: str | None,
+    reply_markup: dict | None,
+) -> bool:
+    body: dict = {"chat_id": chat_id, "video": video_url, "supports_streaming": True}
+    if caption:
+        body["caption"] = caption[:TELEGRAM_VIDEO_CAPTION_LIMIT]
+    if reply_markup:
+        body["reply_markup"] = reply_markup
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.post(_api_url("sendVideo"), json=body)
+        if response.status_code >= 400:
+            logger.warning(
+                "telegram_send_video_failed",
+                extra={
+                    "status_code": response.status_code,
+                    "body": response.text[:300],
+                    "mode": "url",
+                    "url": video_url[:200],
+                },
+            )
+            return False
+        logger.info("telegram_send_video_ok", extra={"chat_id": chat_id, "mode": "url"})
+        return True
+    except Exception:
+        logger.exception("telegram_send_video_url_error", extra={"url": video_url[:200], "chat_id": chat_id})
+        return False
+
+
+async def send_video(
+    chat_id: int,
+    *,
+    video_path: str | Path | None = None,
+    video_url: str | None = None,
+    caption: str | None = None,
+    reply_markup: dict | None = None,
+) -> bool:
+    """Send an MP4 to Telegram.
+
+    Local files are uploaded as multipart ``sendVideo``. Public https URLs are a
+    fallback. Captions longer than 1024 characters go out as a follow-up message
+    so the video still delivers.
+    """
+    caption_text = (caption or "").strip()
+    overflow: str | None = None
+    video_caption = caption_text or None
+    markup_on_video = reply_markup
+    if len(caption_text) > TELEGRAM_VIDEO_CAPTION_LIMIT:
+        video_caption = None
+        overflow = caption_text
+        markup_on_video = None
+
+    path = Path(video_path) if video_path else None
+    if path is not None and not path.is_file():
+        logger.warning("telegram_send_video_missing_file", extra={"path": str(path), "chat_id": chat_id})
+        path = None
+
+    if _telegram_stub_enabled():
+        logger.info(
+            "telegram_stub_send_video",
+            extra={
+                "chat_id": chat_id,
+                "path": str(path) if path else None,
+                "url": video_url,
+                "has_file": bool(path),
+            },
+        )
+        if overflow:
+            await send_message(chat_id, overflow, reply_markup=reply_markup)
+        return bool(path or video_url)
+
+    uploaded = False
+    if path is not None:
+        uploaded = await _post_send_video_multipart(chat_id, path, video_caption, markup_on_video)
+        if not uploaded:
+            logger.warning(
+                "telegram_send_video_multipart_rejected",
+                extra={"chat_id": chat_id, "path": str(path)},
+            )
+
+    public_url = _public_https_video_url(video_url)
+    if not uploaded and public_url:
+        uploaded = await _post_send_video_url(chat_id, public_url, video_caption, markup_on_video)
+        if not uploaded:
+            logger.warning(
+                "telegram_send_video_url_rejected",
+                extra={"chat_id": chat_id, "url": public_url[:200]},
+            )
+
+    if overflow:
+        await send_message(chat_id, overflow, reply_markup=reply_markup)
+        return uploaded
+
+    if uploaded:
+        return True
+
+    fallback = "Видео готово, но Telegram не принял файл. Мы уже разбираемся."
+    if video_url:
+        fallback = f"{fallback}\n{video_url}"
+    await send_message(chat_id, fallback, reply_markup=reply_markup)
+    return False
 
 
 async def send_invoice(chat_id: int, payload: str, title: str, description: str, amount: int) -> None:

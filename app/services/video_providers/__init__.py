@@ -10,7 +10,16 @@ __all__ = [
     "VideoProvider",
     "VideoRequest",
     "get_video_provider",
+    "provider_generates_native_audio",
 ]
+
+
+def provider_generates_native_audio(name: str | None = None) -> bool:
+    """True when the active video model already speaks (Veo via ProxyAPI)."""
+    key = (name or settings.video_provider or "mock").strip().lower()
+    if key != "proxyapi":
+        return False
+    return bool(settings.video_generate_audio)
 
 
 def get_video_provider(name: str | None = None) -> VideoProvider:

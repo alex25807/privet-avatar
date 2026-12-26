@@ -10,6 +10,14 @@ logger = logging.getLogger(__name__)
 
 TELEGRAM_VIDEO_CAPTION_LIMIT = 1024
 
+BOT_COMMANDS = [
+    {"command": "start", "description": "Создать видеопоздравление"},
+    {"command": "new", "description": "Начать поздравление заново"},
+    {"command": "status", "description": "Статус последнего заказа"},
+    {"command": "price", "description": "Цена и что входит в ролик"},
+    {"command": "help", "description": "Как работает бот"},
+]
+
 
 def _api_url(method: str) -> str:
     return f"{settings.telegram_api_base}/bot{settings.telegram_bot_token}/{method}"
@@ -17,6 +25,70 @@ def _api_url(method: str) -> str:
 
 def _telegram_stub_enabled() -> bool:
     return settings.telegram_stub_mode or settings.telegram_bot_token == "replace_me"
+
+
+def bot_menu_registration_enabled() -> bool:
+    token = (settings.telegram_bot_token or "").strip()
+    return (not settings.telegram_stub_mode) and bool(token) and token != "replace_me"
+
+
+async def _post_telegram_method(method: str, body: dict) -> bool:
+    """POST a Bot API method. Returns False on HTTP/API failure; never raises."""
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await client.post(_api_url(method), json=body)
+        if response.status_code >= 400:
+            logger.warning(
+                "telegram_api_call_failed",
+                extra={
+                    "method": method,
+                    "status_code": response.status_code,
+                    "body": response.text[:200],
+                },
+            )
+            return False
+        data = response.json()
+        if isinstance(data, dict) and data.get("ok") is False:
+            logger.warning(
+                "telegram_api_call_rejected",
+                extra={"method": method, "description": str(data.get("description", ""))[:200]},
+            )
+            return False
+        return True
+    except Exception:
+        logger.warning("telegram_api_call_error", extra={"method": method}, exc_info=True)
+        return False
+
+
+async def set_my_commands(commands: list[dict] | None = None) -> bool:
+    return await _post_telegram_method("setMyCommands", {"commands": commands or BOT_COMMANDS})
+
+
+async def set_chat_menu_button() -> bool:
+    return await _post_telegram_method("setChatMenuButton", {"menu_button": {"type": "commands"}})
+
+
+async def register_bot_menu() -> None:
+    """Populate the Telegram ≡ Меню button. Logs a warning on failure; never raises."""
+    if not bot_menu_registration_enabled():
+        logger.info("telegram_register_bot_menu_skipped")
+        return
+    commands_ok = False
+    menu_ok = False
+    try:
+        commands_ok = await set_my_commands()
+        if not commands_ok:
+            logger.warning("telegram_set_my_commands_failed")
+    except Exception:
+        logger.warning("telegram_set_my_commands_failed", exc_info=True)
+    try:
+        menu_ok = await set_chat_menu_button()
+        if not menu_ok:
+            logger.warning("telegram_set_chat_menu_button_failed")
+    except Exception:
+        logger.warning("telegram_set_chat_menu_button_failed", exc_info=True)
+    if commands_ok and menu_ok:
+        logger.info("telegram_bot_menu_registered")
 
 
 async def send_message(

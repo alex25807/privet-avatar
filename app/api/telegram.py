@@ -14,7 +14,13 @@ from app.services.demo_catalog import DEMO_AVATARS, DEMO_VOICES, is_custom_photo
 from app.services.generation import JobResult, generation_service
 from app.services.messages import FULL_FAILED_USER_MESSAGE, PREVIEW_FAILED_USER_MESSAGE
 from app.services.moderation import apply_safe_constraints, has_forbidden_content
-from app.services.orders import ensure_user_state, get_active_or_create_order, get_or_create_user, set_user_state
+from app.services.orders import (
+    ensure_user_state,
+    get_active_or_create_order,
+    get_latest_order,
+    get_or_create_user,
+    set_user_state,
+)
 from app.services.photo_upload import PhotoUploadError, save_order_photo
 from app.services.speech_split import split_hook_and_continuation
 from app.services.telegram import (
@@ -248,6 +254,57 @@ _SCRIPT_EDIT_PROMPT = (
     "я обновлю сценарий. Видео пока не запускаю."
 )
 
+_HELP = (
+    "Как работает бот — коротко:\n\n"
+    "1. Выберите персонажа или загрузите фото\n"
+    "2. Выберите настроение или голос\n"
+    "3. Напишите имя и 2–3 факта о человеке\n"
+    "4. Проверьте полный текст и посмотрите 4-секундную видеопробу\n"
+    "5. Оплатите — полный 16-секундный ролик придёт в этот чат\n\n"
+    "Ещё команды:\n"
+    "/new — начать поздравление заново\n"
+    "/status — статус последнего заказа\n"
+    "/price — цена и что входит в ролик"
+)
+
+_NO_ORDERS_YET = (
+    "Пока заказов нет — давайте сделаем первое видеопоздравление.\n"
+    "Нажмите /start или кнопку ниже."
+)
+
+
+def _price_copy(price_label: str) -> str:
+    return (
+        f"Сейчас видеопоздравление стоит {price_label}.\n\n"
+        "Что входит:\n"
+        "• бесплатный полный сценарий на 16 секунд\n"
+        "• 1 бесплатная 4-секундная видеопроба персонажа\n"
+        "• финальный 16-секундный HD-ролик со звуком и персональным текстом\n"
+        "• готово за 1–3 минуты\n\n"
+        "Нажмите кнопку — начнём."
+    )
+
+
+def parse_bot_command(text: str) -> str | None:
+    """Return the command name without `/` or `@BotUsername`, case-insensitive."""
+    raw = (text or "").strip()
+    if not raw.startswith("/"):
+        return None
+    token = raw.split(None, 1)[0]
+    name = token[1:]
+    if "@" in name:
+        name = name.split("@", 1)[0]
+    name = name.lower()
+    return name or None
+
+
+def _kb_start_greeting() -> dict:
+    return _kb([[("🎬 Создать видеопоздравление", "menu:start")]])
+
+
+def _kb_start_new() -> dict:
+    return _kb([[("🎬 Создать новое поздравление", "menu:new")]])
+
 
 def _avatar_menu() -> str:
     lines = [
@@ -428,6 +485,104 @@ def _resume_keyboard(state: str, user: User, order: VideoOrder) -> dict | None:
         preview_available_flag=preview_available(user),
         price_label=_price_label(order),
     )
+
+
+def order_status_reply(order: VideoOrder, state: str | None = None) -> tuple[str, dict | None]:
+    """Natural-language status of the latest order plus an optional next-step keyboard."""
+    status = order.status
+    price = _price_label(order)
+    pay_kb = _kb([[(f"💳 Оплатить полный ролик (16 сек) — {price}", "adj:pay")]])
+
+    if status == OrderStatus.FULL_DONE.value:
+        return (
+            "🎉 Последнее видеопоздравление уже готово и должно быть в этом чате.\n"
+            "Хотите сделать ещё одно? Нажмите /new или кнопку ниже.",
+            _kb_start_new(),
+        )
+    if status in {
+        OrderStatus.FULL_QUEUED.value,
+        OrderStatus.FULL_PROCESSING.value,
+        OrderStatus.PAID.value,
+    } or state == UserState.FULL_WAIT.value:
+        return (
+            "⏳ Полный 16-секундный ролик уже генерируется. Обычно 1–3 минуты — "
+            "пришлю видео в чат, как будет готово.",
+            None,
+        )
+    if status == OrderStatus.FULL_FAILED.value:
+        return (
+            "Не получилось собрать полный ролик. Оплата сохранена — "
+            "напишите «повторить», и я запущу генерацию ещё раз.",
+            None,
+        )
+    if status == OrderStatus.PAYMENT_WAIT.value or state == UserState.PAYMENT_WAIT.value:
+        return (
+            "Видеопроба готова, жду оплату, чтобы собрать полный 16-секундный ролик.",
+            pay_kb,
+        )
+    if status == OrderStatus.PREVIEW_DONE.value or state == UserState.ADJUST_TEXT.value:
+        return (
+            "🎬 4-секундная видеопроба готова. Можно оплатить полный ролик или поправить текст.",
+            _kb_after_preview(price),
+        )
+    if status in {OrderStatus.PREVIEW_QUEUED.value, OrderStatus.PREVIEW_PROCESSING.value} or (
+        state == UserState.PREVIEW_WAIT.value
+    ):
+        return (
+            "⏳ Готовлю 4-секундную видеопробу персонажа. Обычно 1–3 минуты — "
+            "пришлю ролик в чат, как будет готово.",
+            None,
+        )
+    if status == OrderStatus.PREVIEW_FAILED.value:
+        return (
+            "Видеопроба не собралась. Напишите «повторить» или поправьте текст — "
+            "можно сразу перейти к оплате полного ролика.",
+            None,
+        )
+    if status == OrderStatus.CANCELLED.value:
+        return (
+            "Последний заказ отменён. Нажмите /start, чтобы создать новое видеопоздравление.",
+            _kb_start_greeting(),
+        )
+    if state == UserState.SCRIPT_REVIEW.value:
+        return (
+            "Текст поздравления уже готов — можно посмотреть 4-секундную видеопробу "
+            "или поправить сценарий. Видео ещё не генерирую.",
+            None,
+        )
+    return (
+        "Черновик поздравления ещё собирается: выбираем персонажа, настроение и текст. "
+        "Продолжите в чате или нажмите /new, чтобы начать заново.",
+        None,
+    )
+
+
+async def _start_fresh_greeting(db: Session, user: User, chat_id: int, *, force_new: bool) -> None:
+    order = get_active_or_create_order(db, user.id, chat_id, force_new=force_new)
+    if not order.telegram_chat_id:
+        order.telegram_chat_id = chat_id
+    step_entries.labels(step=UserState.RECIPIENT.value).inc()
+    set_user_state(db, user.id, UserState.RECIPIENT, order.id)
+    db.commit()
+    await send_message(chat_id, _WELCOME, reply_markup=_kb_recipient())
+
+
+async def _resume_or_start_greeting(db: Session, user: User, chat_id: int, state_model: UserStateModel) -> None:
+    current_state = UserState(state_model.state)
+    if current_state not in (UserState.START, UserState.END, UserState.DONE, UserState.RECIPIENT):
+        order = get_active_or_create_order(db, user.id, chat_id)
+        if not order.telegram_chat_id:
+            order.telegram_chat_id = chat_id
+            db.commit()
+        await send_message(
+            chat_id,
+            "У вас уже есть незавершённый заказ.\n\n"
+            "Напишите «заново» или /new чтобы начать с нуля, или продолжите — "
+            f"текущий шаг:\n{_q(current_state.value, order)}",
+            reply_markup=_resume_keyboard(current_state.value, user, order),
+        )
+        return
+    await _start_fresh_greeting(db, user, chat_id, force_new=False)
 
 
 # ── Video delivery ────────────────────────────────────────────────────────────
@@ -765,6 +920,14 @@ async def _handle_callback(
         first_name=tg_user.get("first_name"),
     )
     state_model = ensure_user_state(db, user.id)
+
+    if data == "menu:start":
+        await _resume_or_start_greeting(db, user, chat_id, state_model)
+        return
+    if data == "menu:new":
+        await _start_fresh_greeting(db, user, chat_id, force_new=True)
+        return
+
     order = get_active_or_create_order(db, user.id, chat_id)
 
     if not order.telegram_chat_id:
@@ -964,17 +1127,15 @@ async def telegram_webhook(
         first_name=tg_user.get("first_name"),
     )
     state_model = ensure_user_state(db, user.id)
-    order = get_active_or_create_order(db, user.id, chat_id)
-
-    if not order.telegram_chat_id:
-        order.telegram_chat_id = chat_id
-
-    if not state_model.order_id:
-        state_model.order_id = order.id
-        db.commit()
-        db.refresh(state_model)
 
     if message.get("successful_payment"):
+        order = get_active_or_create_order(db, user.id, chat_id)
+        if not order.telegram_chat_id:
+            order.telegram_chat_id = chat_id
+        if not state_model.order_id:
+            state_model.order_id = order.id
+            db.commit()
+            db.refresh(state_model)
         sp = message["successful_payment"]
         idempotency_key = sp.get("telegram_payment_charge_id") or str(uuid4())
         existing = db.execute(
@@ -995,6 +1156,37 @@ async def telegram_webhook(
         )
         _launch_full(order, user.id, chat_id, db)
         return {"ok": True}
+
+    command = parse_bot_command(text)
+    if command == "help":
+        await send_message(chat_id, _HELP, reply_markup=_kb_start_greeting())
+        return {"ok": True}
+    if command == "price":
+        price_label = format_price_rub(settings.order_price_minor_units)
+        await send_message(chat_id, _price_copy(price_label), reply_markup=_kb_start_greeting())
+        return {"ok": True}
+    if command == "status":
+        latest = get_latest_order(db, user.id)
+        if not latest:
+            await send_message(chat_id, _NO_ORDERS_YET, reply_markup=_kb_start_greeting())
+            return {"ok": True}
+        status_text, status_kb = order_status_reply(latest, state_model.state)
+        await send_message(chat_id, status_text, reply_markup=status_kb)
+        return {"ok": True}
+    if command == "new":
+        await _start_fresh_greeting(db, user, chat_id, force_new=True)
+        return {"ok": True}
+    if command == "start":
+        await _resume_or_start_greeting(db, user, chat_id, state_model)
+        return {"ok": True}
+
+    order = get_active_or_create_order(db, user.id, chat_id)
+    if not order.telegram_chat_id:
+        order.telegram_chat_id = chat_id
+    if not state_model.order_id:
+        state_model.order_id = order.id
+        db.commit()
+        db.refresh(state_model)
 
     low = text.lower()
     current_state = UserState(state_model.state)
@@ -1055,28 +1247,8 @@ async def telegram_webhook(
                 )
             return {"ok": True}
 
-    if low == "/start":
-        if current_state not in (UserState.START, UserState.END, UserState.RECIPIENT):
-            await send_message(
-                chat_id,
-                "У вас уже есть незавершённый заказ.\n\n"
-                "Напишите «заново» чтобы начать с нуля, или продолжите — "
-                f"текущий шаг:\n{_q(current_state.value, order)}",
-                reply_markup=_resume_keyboard(current_state.value, user, order),
-            )
-            return {"ok": True}
-        step_entries.labels(step=UserState.RECIPIENT.value).inc()
-        set_user_state(db, user.id, UserState.RECIPIENT, order.id)
-        db.commit()
-        await send_message(chat_id, _WELCOME, reply_markup=_kb_recipient())
-        return {"ok": True}
-
     if low in ("заново", "начать заново", "restart"):
-        new_order = get_active_or_create_order(db, user.id, chat_id, force_new=True)
-        new_order.telegram_chat_id = chat_id
-        set_user_state(db, user.id, UserState.RECIPIENT, new_order.id)
-        db.commit()
-        await send_message(chat_id, _WELCOME, reply_markup=_kb_recipient())
+        await _start_fresh_greeting(db, user, chat_id, force_new=True)
         return {"ok": True}
 
     if low == "оплатить":

@@ -13,6 +13,7 @@ from app.config import settings
 from app.services.generation import generation_service
 from app.services.logging import setup_logging
 from app.services.metrics import render_metrics
+from app.services.telegram import register_bot_menu
 from app.services.telegram_poller import run_poller
 
 setup_logging()
@@ -29,6 +30,7 @@ async def lifespan(_app: FastAPI):
         logger.exception("startup_generation_jobs_resume_failed")
     poller_task: asyncio.Task | None = None
     if not settings.telegram_stub_mode and settings.telegram_bot_token not in ("replace_me", ""):
+        await register_bot_menu()
         poller_task = asyncio.create_task(run_poller(), name="telegram_poller")
         logger.info("telegram_poller_task_created")
     yield
